@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN 設定 v1</title>
+<title>MAG-SCAN 設定 v2</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -48,7 +48,7 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN 設定 v1</h1>
+<h1>MAG-SCAN 設定 v2</h1>
 
 <div class="card">
   <div class="row">
@@ -56,7 +56,7 @@
     <button id="bDisconnect" disabled>切断</button>
   </div>
   <div id="status">未接続</div>
-  <p class="note" style="margin-bottom:0">本体の電源を入れ、USB-OTG ケーブルでつないでから押してください。設定を変えるとすぐ本体の画面に出ます。「保存」を押すまでは、電源を切ると元に戻ります。</p>
+  <p class="note" style="margin-bottom:0">本体の電源を入れ、USB-OTG ケーブルでつないでから押してください。切れても自動でつなぎ直します（「切断」を押すまで）。設定を変えるとすぐ本体の画面に出ます。「保存」を押すまでは、電源を切ると元に戻ります。</p>
 </div>
 
 <h2>設定</h2>
@@ -134,7 +134,8 @@ const SCHEMA = [
     { k:'show_bar', t:'sw', l:'磁束のバー' },
     { k:'show_bat', t:'sw', l:'電池' },
     { k:'show_ms',  t:'sw', l:'M（スケール）と SND' },
-    { k:'num_size', t:'sel', l:'数字の大きさ', o:[[2,'通常'],[3,'大（mm・uT は省く）']] },
+    { k:'num_size', t:'sel', l:'数字の大きさ', o:[[2,'通常'],[3,'大'],[4,'特大'],[5,'最大']],
+      n:'大きくするほど mm・uT は省きます。特大と最大は入る項目だけ出ます', fit:true },
   ]},
   { g:'スタイルと色', items:[
     { k:'style', t:'sel', l:'表示スタイル', o:[[1,'LED 7×7'],[0,'レーダー']] },
@@ -208,9 +209,22 @@ function buildForm(){
         card.appendChild(ng);
       }
       if(it.n){ const n=document.createElement('div'); n.className='note'; n.style.marginTop='-4px'; n.textContent=it.n; card.appendChild(n); }
+      if(it.fit){ const f=document.createElement('div'); f.className='note'; f.id='fitNote'; f.style.color='#f0c05a'; card.appendChild(f); }
       ctl[it.k]={ input, val, it };
     }
   }
+}
+/* 特大・最大で出る項目 (ファーム v7 の bigLayout と同じ計算) */
+function fitNote(c){
+  const el=$('fitNote'); if(!el) return;
+  const s=+c.num_size; if(s<4){ el.textContent=''; return; }
+  const names=['H','磁束','D'], keys=['show_h','show_ut','show_d'], cw=6*s, w=[12+4*cw, 4*cw, 12+2*cw];
+  let x=4; const shown=[], hidden=[];
+  for(let i=0;i<3;i++){
+    if(!c[keys[i]]) continue;
+    if(x+w[i]<=236){ shown.push(names[i]); x+=w[i]+6; } else hidden.push(names[i]);
+  }
+  el.textContent = `出る項目: ${shown.join('・')||'なし'}` + (hidden.length? `（${hidden.join('・')} は入りません。出したいときは他の項目を OFF にしてください）`:'');
 }
 function checkGeom(){
   const ok=geomOk(+ctl.led_r.input.value, +ctl.led_pitch.input.value);
@@ -227,40 +241,54 @@ function showCfg(c, saved){
     else input.value = v;
     if(val) val.textContent = v+' '+it.u;
   }
-  checkGeom();
+  checkGeom(); fitNote(c);
   $('saveState').textContent = saved ? '保存済み（電源を切っても残ります）' : '保存していない変更があります';
   $('saveState').className = saved ? 'ok' : 'mid';
 }
 
-/* ===================== USBシリアル (WebUSB で CDC を直接扱う) ===================== */
+/* ===================== USBシリアル (WebUSB で CDC を直接扱う) =====================
+ * v2: 自動つなぎ直し
+ *  ・受信が止まった / USBが外れた / 返事が来ない → 選択画面なしで1秒ごとにつなぎ直す
+ *  ・2秒ごとに ?ver を送り、2回続けて返事がなければ切れたとみなす
+ *  ・返事が来なかった変更は覚えておき、つながったら送り直す
+ *  ・「切断」を押したときと、ファーム書き込み中はつなぎ直さない */
 let link=null;          // {dev, write, close}
+let wantConnected=false, reconnecting=false, missed=0;
 let rxBuf='';
-let waiter=null;        // 返事待ち {resolve, reject, timer}
+let waiter=null;        // 返事待ち {resolve, reject, timer, accept}
 let queue=Promise.resolve();
+const pending=new Map();          // 送れなかった変更 キー→値
+const PING_MS=2000, PING_TIMEOUT_MS=1500, PING_MISS_MAX=2, REQ_TIMEOUT_MS=2500;
+const isVer = j => j.ok===false || 'cfgver' in j;
+const isCfg = j => j.ok===false || 'cfg' in j;
 
 function onLine(line){
   line=line.trim(); if(!line) return;
   if(line[0]!=='{'){ log('本体: '+line); return; }
-  let j; try{ j=JSON.parse(line); }catch(e){ log('読めない返事: '+line,'ng'); return; }
-  if(waiter){ clearTimeout(waiter.timer); const w=waiter; waiter=null; w.resolve(j); }
+  let j; try{ j=JSON.parse(line); }catch(e){ log('読めない返事を捨てました','mid'); return; }
+  if(waiter && waiter.accept(j)){ clearTimeout(waiter.timer); const w=waiter; waiter=null; w.resolve(j); }
 }
 function rx(text){
   rxBuf+=text; let i;
   while((i=rxBuf.search(/[\r\n]/))>=0){ const l=rxBuf.slice(0,i); rxBuf=rxBuf.slice(i+1); onLine(l); }
 }
-/* コマンドを1つずつ順に送り、1行のJSONの返事を待つ */
-function request(cmd, timeoutMs=2000){
+function failWaiter(msg){ if(waiter){ clearTimeout(waiter.timer); const w=waiter; waiter=null; w.reject(new Error(msg)); } }
+
+/* コマンドを1つずつ順に送り、合う形の1行JSONの返事を待つ */
+function request(cmd, accept, timeoutMs=REQ_TIMEOUT_MS){
   const p = queue.then(()=>new Promise(async (resolve,reject)=>{
     if(!link){ reject(new Error('未接続')); return; }
-    waiter={ resolve, reject, timer:setTimeout(()=>{ waiter=null; reject(new Error('返事がありません')); }, timeoutMs) };
-    try{ await link.write(enc.encode(cmd+'\n')); }
-    catch(e){ clearTimeout(waiter.timer); waiter=null; reject(e); }
+    const l=link;
+    waiter={ resolve, reject, accept, timer:setTimeout(()=>{ waiter=null; reject(new Error('返事がありません')); }, timeoutMs) };
+    try{ await l.write(enc.encode(cmd+'\n')); }
+    catch(e){ failWaiter('送れません'); onLinkLost('送信できません'); }
   }));
   queue = p.catch(()=>{});
   return p;
 }
 
 async function openCdc(dev){
+  if(dev.opened){ try{ await dev.close(); }catch(_){} }
   await dev.open();
   if(!dev.configuration) await dev.selectConfiguration(1);
   let ctrl=null, data=null;
@@ -281,92 +309,142 @@ async function openCdc(dev){
   try{ await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:idx}, lc); }catch(e){ log('通信速度の設定に失敗(続行): '+e.message,'mid'); }
   // SET_CONTROL_LINE_STATE DTR=1 RTS=1
   try{ await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x03,index:idx}); }catch(e){ log('DTRの設定に失敗(続行): '+e.message,'mid'); }
-  let alive=true; rxBuf='';
-  (async()=>{ while(alive){ try{ const r=await dev.transferIn(epIn,64); if(r.data&&r.data.byteLength) rx(dec.decode(r.data,{stream:true})); }
-                            catch(e){ if(alive) log('受信が止まりました: '+e.message,'mid'); break; } } })();
-  return { dev,
+  const L={ dev, alive:true,
     write: d => dev.transferOut(epOut, d),
-    close: async()=>{ alive=false; try{ await dev.close(); }catch(e){} } };
+    close: async()=>{ L.alive=false; try{ await dev.close(); }catch(e){} } };
+  rxBuf='';
+  (async()=>{ const dc=new TextDecoder();
+    while(L.alive){
+      try{ const r=await dev.transferIn(epIn,64); if(r.data&&r.data.byteLength) rx(dc.decode(r.data,{stream:true})); }
+      catch(e){ if(L.alive && link===L) onLinkLost('受信が止まりました'); break; }
+    } })();
+  return L;
 }
 
 function setConnected(on){
-  $('bDisconnect').disabled=!on;
-  $('bConnect').disabled=on || flashing;
-  if(!on){ $('settings').classList.add('off'); cfg=null; }
+  $('bDisconnect').disabled=!(on||wantConnected);
+  if(!on){ $('settings').classList.add('off'); }
   refreshFlash();
 }
 
+/* つながったら版と設定を読み、送れなかった変更を送り直す */
 async function afterOpen(){
   setStatus('接続しました。設定を読んでいます…','mid');
   await sleep(150);
   let ver;
-  try{ ver=await request('?ver'); }
+  try{ ver=await request('?ver', isVer); }
   catch(e){
+    if(!link || everSettings) throw e;   // 一度設定対応と分かった本体なら、返事なし = つながっていない
     setStatus('つながりましたが、設定に対応していないファームです（v5 以前）','mid');
     log('?ver に返事がありません。設定を使うには v6 以降を書き込んでください。','mid');
     fwVersion=null; refreshFlash(); return;
   }
-  fwVersion=ver.fw;
+  fwVersion=ver.fw; missed=0; everSettings=true;
   log(`本体のファーム: ${ver.fw}（設定の版 ${ver.cfgver}）`,'ok');
-  const r=await request('?cfg');
+  for(const [k,v] of [...pending]){
+    log(`送れなかった変更を送り直します: ${k} = ${v}`,'mid');
+    if(!await sendSet(k,v)) throw new Error('送り直しに失敗');
+  }
+  const r=await request('?cfg', isCfg);
   showCfg(r.cfg, r.saved);
   $('settings').classList.remove('off');
   setStatus(`接続中（ファーム ${ver.fw}）`,'ok');
   refreshFlash();
 }
 
-let fwVersion=null;
+let fwVersion=null, everSettings=false;
 async function connect(){
+  everSettings=false;
   try{
     setStatus('接続中…','mid');
     const dev=await navigator.usb.requestDevice({ filters:[{ vendorId: VID_RP }] });
     link=await openCdc(dev);
+    wantConnected=true;
     log(`接続: ${dev.productName||'?'}`,'ok');
     setConnected(true);
     await afterOpen();
   }catch(e){
-    if(link){ try{ await link.close(); }catch(_){} }
-    link=null; setConnected(false); setStatus('接続できませんでした','ng'); log(`接続失敗: ${e.name}: ${e.message}`,'ng');
+    if(link){ const l=link; link=null; await l.close(); }
+    if(wantConnected){ startReconnect(); return; }
+    setConnected(false); setStatus('接続できませんでした','ng'); log(`接続失敗: ${e.name}: ${e.message}`,'ng');
   }
 }
 async function disconnect(){
-  if(link){ try{ await link.close(); }catch(_){} }
-  link=null; fwVersion=null; setConnected(false); setStatus('未接続');
+  wantConnected=false;
+  if(link){ const l=link; link=null; await l.close(); }
+  failWaiter('切断');
+  fwVersion=null; setConnected(false); setStatus('未接続');
 }
 
-/* 一度許可したUSBシリアル機器へ、選択画面なしでつなぎ直す (書き込み後の再起動用) */
-async function reconnectCdc(timeoutMs=15000){
-  const t0=Date.now();
-  while(Date.now()-t0<timeoutMs){
+/* 接続が切れた。つなぎ直しを始める */
+function onLinkLost(reason){
+  if(!link) return;
+  const l=link; link=null; l.close();
+  failWaiter(reason);
+  fwVersion=null;
+  log(`接続が切れました（${reason}）`,'mid');
+  setConnected(false);
+  if(wantConnected && !flashing) startReconnect();
+  else setStatus('未接続');
+}
+
+/* 一度許可した本体へ、選択画面なしで1秒ごとにつなぎ直す (「切断」を押すまで続ける) */
+async function startReconnect(){
+  if(reconnecting) return;
+  reconnecting=true;
+  let tries=0;
+  while(wantConnected && !link && !flashing){
+    setStatus(`つなぎ直し中…（${++tries}回目）`,'mid');
     for(const d of (await navigator.usb.getDevices()).filter(d=>d.vendorId===VID_RP)){
-      try{ link=await openCdc(d); setConnected(true); return true; }catch(_){ try{ await d.close(); }catch(__){} }
+      try{ link=await openCdc(d); break; }catch(_){ try{ await d.close(); }catch(__){} }
     }
-    await sleep(700);
+    if(link){
+      try{ await afterOpen(); log('つなぎ直しました','ok'); break; }
+      catch(e){ if(link){ const l=link; link=null; await l.close(); } }
+    }
+    await sleep(1000);
   }
-  return false;
+  reconnecting=false;
+  setConnected(!!link);
 }
 
+/* 2秒ごとの生存確認 */
+setInterval(async()=>{
+  if(!link || !fwVersion || flashing || waiter || reconnecting) return;
+  try{ await request('?ver', isVer, PING_TIMEOUT_MS); missed=0; }
+  catch(e){ if(link && ++missed>=PING_MISS_MAX){ missed=0; onLinkLost('返事がありません'); } }
+}, PING_MS);
+
+/* 変更を送る。送れなかったら覚えておき、つないでから送り直す。成功で true */
 async function sendSet(k, v){
+  pending.set(k, v);
+  if(!link){ log(`未接続のため、つながったら送ります: ${k} = ${v}`,'mid'); return false; }
   try{
-    const r=await request(`set ${k} ${v}`);
-    if(!r.ok){ log(`${k} を変えられません: ${r.err}`,'ng'); const c=await request('?cfg'); showCfg(c.cfg,c.saved); return; }
+    const r=await request(`set ${k} ${v}`, isCfg);
+    pending.delete(k);
+    if(!r.ok){ log(`${k} を変えられません: ${r.err}`,'ng'); const c=await request('?cfg', isCfg); showCfg(c.cfg,c.saved); return true; }
     log(`変更: ${k} = ${v}`);
     showCfg(r.cfg, r.saved);
-  }catch(e){ log(`送れませんでした（${k}）: ${e.message}`,'ng'); }
+    return true;
+  }catch(e){
+    log(`送れませんでした（${k}）: ${e.message}。つながったら送り直します`,'mid');
+    onLinkLost('返事がありません');
+    return false;
+  }
 }
 
-$('bSave').onclick=async()=>{
-  try{ const r=await request('save', 4000); showCfg(r.cfg, r.saved); log('保存しました','ok'); }
-  catch(e){ log('保存できませんでした: '+e.message,'ng'); }
+async function simpleCmd(cmd, okMsg, ngMsg){
+  try{ const r=await request(cmd, isCfg, 4000); showCfg(r.cfg, r.saved); log(okMsg,'ok'); }
+  catch(e){ log(`${ngMsg}: ${e.message}`,'ng'); onLinkLost('返事がありません'); }
+}
+$('bSave').onclick=()=>{
+  if(pending.size){ log('送れていない変更があります。つながってから保存してください','mid'); return; }
+  simpleCmd('save','保存しました','保存できませんでした');
 };
-$('bLoad').onclick=async()=>{
-  try{ const r=await request('load'); showCfg(r.cfg, r.saved); log('保存した設定に戻しました','ok'); }
-  catch(e){ log('戻せませんでした: '+e.message,'ng'); }
-};
+$('bLoad').onclick=()=>{ pending.clear(); simpleCmd('load','保存した設定に戻しました','戻せませんでした'); };
 $('bReset').onclick=async()=>{
   if(!await confirmDlg('すべての設定を初期値（v5 と同じ見た目と動き）に戻して保存します。よろしいですか？','初期値に戻す')) return;
-  try{ const r=await request('reset', 4000); showCfg(r.cfg, r.saved); log('初期値に戻して保存しました','ok'); }
-  catch(e){ log('初期化できませんでした: '+e.message,'ng'); }
+  pending.clear(); simpleCmd('reset','初期値に戻して保存しました','初期化できませんでした');
 };
 
 /* ===================== ファーム更新 (PICOBOOT) =====================
@@ -528,7 +606,9 @@ async function writeImage(){
 async function startFlash(){
   const name=$('file').files[0].name;
   if(!await confirmDlg(`本体のファームを「${name}」に書き換えます。書き込み中はUSBを抜かないでください。よろしいですか？`,'書き込む')) return;
+  const hadLink = !!link;       // 書き込み後につなぎ直すのは、元々つながっていたときだけ
   flashing=true; refreshFlash(); setProg(0);
+  let done=false;
   try{
     if(!pdev){
       /* 通常の本体 → "!pboot!" でドライブなしの書き込みモードへ */
@@ -536,11 +616,12 @@ async function startFlash(){
       try{ await link.write(enc.encode('!pboot!')); }catch(_){}
       log('"!pboot!" を送りました。本体が書き込みモードに入ると接続は切れます（正常）','mid');
       await sleep(400);
-      await disconnect();
+      if(link){ const l=link; link=null; await l.close(); }
+      failWaiter('書き込みモードへ'); fwVersion=null; setConnected(false); setStatus('書き込みモード');
       if(!await findPico(8000)){
         setFStatus('「書き込み口に接続」を押して、出てきた機器を選んでください','mid');
         log('書き込み口を自動で見つけられませんでした（初めてのときは選ぶ必要があります）','mid');
-        flashing=false; refreshFlash(); return;
+        wantConnected=false; flashing=false; refreshFlash(); return;
       }
     }
     const ok=await writeImage();
@@ -551,10 +632,10 @@ async function startFlash(){
     }
     setFStatus('完了しました。本体が再起動します','ok');
     log('完了。本体の再起動を待っています…','ok');
-    await sleep(1500);
-    if(await reconnectCdc(15000)){ log('再起動した本体につなぎ直しました','ok'); await afterOpen(); }
-    else log('自動でつなぎ直せませんでした。必要なら「本体に接続」を押してください。','mid');
+    done=true;
   }finally{ flashing=false; refreshFlash(); }
+  if(done && hadLink){ await sleep(1500); wantConnected=true; startReconnect(); }
+  else if(!done && hadLink) wantConnected=false;
 }
 
 $('bPico').onclick=async()=>{
@@ -574,9 +655,11 @@ $('bDisconnect').onclick=async()=>{ await disconnect(); log('切断'); };
 $('bClear').onclick=()=>{ logEl.textContent=''; };
 $('bCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(logEl.textContent); log('ログをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
 if('usb' in navigator) navigator.usb.addEventListener('disconnect',e=>{
-  if(link && e.device===link.dev && !flashing){ log('USBが外れました','mid'); link=null; fwVersion=null; setConnected(false); setStatus('未接続'); }
+  if(link && e.device===link.dev && !flashing) onLinkLost('USBが外れました');
   if(pdev && e.device===pdev && !flashing){ log('書き込み口が外れました','mid'); pdev=null; refreshFlash(); }
 });
+/* 許可済みの本体が挿し直されたら、すぐつなぎ直す */
+if('usb' in navigator) navigator.usb.addEventListener('connect',()=>{ if(wantConnected && !link && !flashing) startReconnect(); });
 
 buildForm();
 log(('usb' in navigator) ? '準備完了。「本体に接続」を押してください。' : 'このブラウザには WebUSB がありません（Android の Chrome で開いてください）', ('usb' in navigator)?'':'ng');
