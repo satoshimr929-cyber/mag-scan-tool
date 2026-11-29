@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN 設定 v2</title>
+<title>MAG-SCAN 設定 v3</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -48,7 +48,7 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN 設定 v2</h1>
+<h1>MAG-SCAN 設定 v3</h1>
 
 <div class="card">
   <div class="row">
@@ -134,8 +134,8 @@ const SCHEMA = [
     { k:'show_bar', t:'sw', l:'磁束のバー' },
     { k:'show_bat', t:'sw', l:'電池' },
     { k:'show_ms',  t:'sw', l:'M（スケール）と SND' },
-    { k:'num_size', t:'sel', l:'数字の大きさ', o:[[2,'通常'],[3,'大'],[4,'特大'],[5,'最大']],
-      n:'大きくするほど mm・uT は省きます。特大と最大は入る項目だけ出ます', fit:true },
+    { k:'num_size', t:'sel', l:'数字の大きさ', o:[[2,'通常'],[3,'大'],[4,'特大'],[5,'超特大'],[6,'最大']],
+      n:'大以上は mm を省き、磁束には小さく uT を付けます。入る項目だけ出ます（最大は1項目でバーなし。特大以上は本体ファーム v8 が必要）', fit:true },
   ]},
   { g:'スタイルと色', items:[
     { k:'style', t:'sel', l:'表示スタイル', o:[[1,'LED 7×7'],[0,'レーダー']] },
@@ -214,17 +214,17 @@ function buildForm(){
     }
   }
 }
-/* 特大・最大で出る項目 (ファーム v7 の bigLayout と同じ計算) */
+/* 大きい数字で出る項目 (ファーム v8 の bigLayout と同じ計算) */
 function fitNote(c){
   const el=$('fitNote'); if(!el) return;
-  const s=+c.num_size; if(s<4){ el.textContent=''; return; }
-  const names=['H','磁束','D'], keys=['show_h','show_ut','show_d'], cw=6*s, w=[12+4*cw, 4*cw, 12+2*cw];
-  let x=4; const shown=[], hidden=[];
+  const s=+c.num_size; if(s<3){ el.textContent=''; return; }
+  const names=['H','磁束','D'], keys=['show_h','show_ut','show_d'], cw=6*s, w=[12+4*cw, 12+4*cw, 12+2*cw];
+  let sum=0; const shown=[], hidden=[];
   for(let i=0;i<3;i++){
     if(!c[keys[i]]) continue;
-    if(x+w[i]<=236){ shown.push(names[i]); x+=w[i]+6; } else hidden.push(names[i]);
+    if(sum+w[i]+6*shown.length<=236){ shown.push(names[i]); sum+=w[i]; } else hidden.push(names[i]);
   }
-  el.textContent = `出る項目: ${shown.join('・')||'なし'}` + (hidden.length? `（${hidden.join('・')} は入りません。出したいときは他の項目を OFF にしてください）`:'');
+  el.textContent = `出る項目: ${shown.join('・')||'なし'}` + (hidden.length? `（${hidden.join('・')} は入りません。出したいときは他の項目を OFF にしてください）`:'') + (s>=6?'。バーは出ません':'');
 }
 function checkGeom(){
   const ok=geomOk(+ctl.led_r.input.value, +ctl.led_pitch.input.value);
