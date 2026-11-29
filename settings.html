@@ -696,6 +696,7 @@ $('bFlash').onclick=startFlash;
  * 原点はセンサーの中心 (ケースの下の端から 31.55mm、左右の真ん中)。
  * 高さはケースの裏面から磁石の上面まで[mm]。治具の柱の数字と同じ。                       */
 const M_HEIGHTS = [10,20,30,40,50,60];
+const M_STACK = {10:'10',20:'20',30:'30',40:'10＋30',50:'20＋30',60:'10＋20＋30'};   // 柱の重ね方
 const M_KEY = 'magscan_meas_v1';
 function mPointsS(){
   const pts=[[0,0]];
@@ -741,7 +742,7 @@ function mShow(){
     const prev=M_PLAN[i-1];
     const change = !prev || prev.h!==cur.h || prev.pole!==cur.pole;
     $('mStep').textContent = `高さ ${cur.h}mm ／ ${dirText(cur.x,cur.y)}`;
-    $('mSub').textContent = `磁石の${cur.pole==='S'?'S極':'N極'}を上にして台を置く` + (change? `（ここから柱 ${cur.h} に替える${prev&&prev.pole!==cur.pole?'・台の磁石を裏返す':''}）`:'');
+    $('mSub').textContent = `磁石の${cur.pole==='S'?'S極':'N極'}を上にして台を置く` + (change? `（ここから柱を ${M_STACK[cur.h]} に替える${prev&&prev.pole!==cur.pole?'・台の磁石を裏返す':''}）`:'');
     $('mSub').style.color = change? '#f0c05a' : '#c9d1d9';
     $('mRec').disabled=false;
   }
