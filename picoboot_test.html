@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG-SCAN 書き込み口テスト v1</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0 auto; background:#121417; color:#e6e6e6; font-family: system-ui, sans-serif;
+         padding:14px 12px 40px; max-width:520px; }
+  h1 { font-size:17px; margin:4px 0 12px; }
+  h2 { font-size:13px; color:#9aa3ad; margin:18px 0 6px; font-weight:600; }
+  .card { background:#1b1f24; border:1px solid #2c323a; border-radius:10px; padding:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  button { flex:1; min-width:120px; font-size:15px; padding:12px 8px; border-radius:9px;
+           border:1px solid #3a424c; background:#262c33; color:#eee; }
+  button.main { background:#0a5566; border-color:#16a0b8; }
+  button:disabled { opacity:.4; }
+  .ok { color:#5fd38a; } .ng { color:#ff6b6b; } .mid { color:#f0c05a; }
+  #status { font-size:15px; font-weight:600; margin-bottom:8px; }
+  #log { background:#0b0d0f; border:1px solid #2c323a; border-radius:8px; padding:8px;
+         font: 12px/1.5 ui-monospace, monospace; height:260px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .note { font-size:12px; color:#8a939d; line-height:1.6; }
+</style>
+</head>
+<body>
+<h1>MAG-SCAN 書き込み口テスト v1</h1>
+
+<div class="card">
+  <p class="note" style="margin-top:0">本体を書き込みモード（画面が UPDATE / BOOTSEL）にしてから使います。このページは<b>読むだけ</b>で、ファームの書き込みはしません。</p>
+  <div id="status">未接続</div>
+  <div class="row">
+    <button class="main" id="bConnect">書き込み口に接続</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button id="bRead" disabled>ROMを読んで確認</button>
+    <button id="bReboot" disabled>通常起動に戻す</button>
+  </div>
+  <p class="note">「通常起動に戻す」は、書き込まずに今のファームで再起動します（USBを抜く代わり）。</p>
+</div>
+
+<h2>ログ</h2>
+<div id="log"></div>
+<div class="row" style="margin-top:8px">
+  <button id="bCopy">ログをコピー</button>
+  <button id="bClear">ログを消す</button>
+</div>
+
+<script>
+/* RP2040 ブートROMの PICOBOOT インターフェース (USB vendor class 0xFF) を WebUSB で扱う。
+ * コマンドは 32 バイト固定:
+ *   u32 dMagic=0x431fd10b, u32 dToken, u8 bCmdId, u8 bCmdSize, u16 0, u32 dTransferLength, u8 args[16]
+ * データがあればその後にデータ段、最後に逆向きの 0 バイト転送で完了 (ACK)。 */
+const VID_RP = 0x2E8A;
+const MAGIC = 0x431fd10b;
+const CMD = { EXCLUSIVE:0x01, REBOOT:0x02, FLASH_ERASE:0x03, READ:0x84, WRITE:0x05, EXIT_XIP:0x06, ENTER_CMD_XIP:0x07 };
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+let dev=null, itf=-1, epIn=-1, epOut=-1, token=1;
+
+function ts(){ return new Date().toTimeString().slice(0,8); }
+function log(m,c){ const s=document.createElement('span'); if(c) s.className=c; s.textContent=`[${ts()}] ${m}\n`; logEl.appendChild(s); logEl.scrollTop=logEl.scrollHeight; }
+function setStatus(t,c){ const e=$('status'); e.textContent=t; e.className=c||''; }
+function hex(u8){ return Array.from(u8,b=>b.toString(16).padStart(2,'0')).join(' '); }
+function enable(on){ $('bRead').disabled=!on; $('bReboot').disabled=!on; $('bConnect').disabled=on; }
+
+function makeCmd(id, argBytes, transferLen){
+  const b=new ArrayBuffer(32), v=new DataView(b);
+  v.setUint32(0,MAGIC,true); v.setUint32(4,token++,true);
+  v.setUint8(8,id); v.setUint8(9,argBytes.length); v.setUint16(10,0,true);
+  v.setUint32(12,transferLen,true);
+  new Uint8Array(b,16,16).set(argBytes);
+  return b;
+}
+function u32s(...vals){ const b=new Uint8Array(vals.length*4), v=new DataView(b.buffer); vals.forEach((x,i)=>v.setUint32(i*4,x>>>0,true)); return b; }
+
+async function resetInterface(){
+  await dev.controlTransferOut({requestType:'vendor',recipient:'interface',request:0x41,value:0,index:itf});
+}
+async function cmdStatus(){
+  const r=await dev.controlTransferIn({requestType:'vendor',recipient:'interface',request:0x42,value:0,index:itf},16);
+  const v=r.data; return { token:v.getUint32(0,true), status:v.getUint32(4,true), cmd:v.getUint8(8), inProgress:v.getUint8(9) };
+}
+
+/* データ IN 付きコマンド */
+async function cmdIn(id, args, len){
+  await dev.transferOut(epOut, makeCmd(id,args,len));
+  const r=await dev.transferIn(epIn, len);
+  await dev.transferOut(epOut, new Uint8Array(0));      // ACK
+  return new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+}
+/* データなしコマンド */
+async function cmdNoData(id, args){
+  await dev.transferOut(epOut, makeCmd(id,args,0));
+  await dev.transferIn(epIn, 1);                        // ACK (0バイト)
+}
+
+async function connect(){
+  try{
+    setStatus('接続中…','mid');
+    dev = await navigator.usb.requestDevice({ filters:[{ vendorId: VID_RP }] });
+    log(`選択: ${dev.productName||'?'} (VID ${dev.vendorId.toString(16)} / PID ${dev.productId.toString(16)})`);
+    await dev.open();
+    if(!dev.configuration) await dev.selectConfiguration(1);
+    for(const i of dev.configuration.interfaces){
+      const a=i.alternates[0];
+      log(`インターフェース ${i.interfaceNumber}: class 0x${a.interfaceClass.toString(16)} / 端点 ${a.endpoints.length}`);
+      if(a.interfaceClass===0xFF && a.endpoints.length===2){
+        itf=i.interfaceNumber;
+        epIn=a.endpoints.find(e=>e.direction==='in').endpointNumber;
+        epOut=a.endpoints.find(e=>e.direction==='out').endpointNumber;
+      }
+    }
+    if(itf<0) throw new Error('PICOBOOT が見つかりません（本体が書き込みモードになっていないかもしれません）');
+    await dev.claimInterface(itf);
+    log(`PICOBOOT（インターフェース ${itf}）を確保`,'ok');
+    await resetInterface();
+    const st=await cmdStatus();
+    log(`状態: status=${st.status} inProgress=${st.inProgress}`);
+    setStatus('書き込み口に接続しました','ok'); enable(true);
+  }catch(e){
+    setStatus('接続できませんでした','ng'); log(`失敗: ${e.name}: ${e.message}`,'ng');
+    try{ if(dev) await dev.close(); }catch(_){}
+    dev=null; itf=-1; enable(false);
+  }
+}
+
+/* ブートROM先頭を読む。0x10 からの 3 バイトが 'M','u',0x01 なら RP2040 のROM */
+async function readRom(){
+  try{
+    const d=await cmdIn(CMD.READ, u32s(0x00000000, 32), 32);
+    log('ROM 0x00-0x1F: '+hex(d));
+    const ok = d[0x10]===0x4d && d[0x11]===0x75 && d[0x12]===0x01;
+    log(ok ? `RP2040 のブートROMを確認（版 ${d[0x13]}）。書き込み口は使えます。` : 'ROMの目印が一致しません', ok?'ok':'ng');
+  }catch(e){
+    log(`読み取り失敗: ${e.name}: ${e.message}`,'ng');
+    try{ await resetInterface(); const st=await cmdStatus(); log(`状態: status=${st.status}`); }catch(_){}
+  }
+}
+
+/* 書き込まずに再起動 (pc=0, sp=0 → フラッシュから通常起動) */
+async function reboot(){
+  try{
+    await cmdNoData(CMD.REBOOT, u32s(0, 0, 500));
+    log('再起動を指示しました。本体が通常の画面に戻れば成功です。','ok');
+  }catch(e){ log(`再起動の指示: ${e.name}: ${e.message}`,'mid'); }
+  try{ await dev.close(); }catch(_){}
+  dev=null; itf=-1; enable(false); setStatus('未接続');
+}
+
+$('bConnect').onclick=connect;
+$('bRead').onclick=readRom;
+$('bReboot').onclick=reboot;
+$('bClear').onclick=()=>{ logEl.textContent=''; };
+$('bCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(logEl.textContent); log('ログをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
+if('usb' in navigator) navigator.usb.addEventListener('disconnect',()=>{ if(dev){ log('USBが外れました','mid'); dev=null; itf=-1; enable(false); setStatus('未接続'); } });
+log(('usb' in navigator) ? '準備完了。本体を書き込みモードにしてUSBでつなぎ、「書き込み口に接続」を押してください。' : 'このブラウザには WebUSB がありません','');
+</script>
+</body>
+</html>
