@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN 設定 v3</title>
+<title>MAG-SCAN 設定 v4</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -43,12 +43,17 @@
   #settings.off { opacity:.35; pointer-events:none; }
   #saveState { font-size:13px; margin:0 0 8px; }
   .geomNg { font-size:12px; color:#ff6b6b; display:none; padding-top:4px; }
+  #meas.off { opacity:.35; pointer-events:none; }
+  #mStep { font-size:17px; font-weight:700; margin:4px 0; }
+  #mSub { font-size:14px; color:#c9d1d9; margin-bottom:6px; }
+  #mLast { font: 12px/1.5 ui-monospace, monospace; color:#bfe7ef; min-height:18px; }
+  svg#mGrid { width:100%; max-width:260px; display:block; margin:6px auto; }
   .dlg { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; align-items:center; justify-content:center; padding:20px; }
   .dlg .card { max-width:420px; }
 </style>
 </head>
 <body>
-<h1>MAG-SCAN 設定 v3</h1>
+<h1>MAG-SCAN 設定 v4</h1>
 
 <div class="card">
   <div class="row">
@@ -70,6 +75,40 @@
     <div class="row" style="margin-top:8px"><button class="warn" id="bReset">初期値に戻す</button></div>
   </div>
   <div id="groups"></div>
+</div>
+
+<h2>補正の測定（本体ファーム v9 以降）</h2>
+<div id="meas" class="off">
+  <div class="card">
+    <p class="note" style="margin-top:0">測定用の治具に本体を画面を上にしてはめます。磁石は台に入れ、案内された穴に台のピンを差して「記録」を押します（磁石を動かすときは、本体ごと枠を持ち上げると楽です）。高さは「ケースの裏面から磁石の上面まで」です。記録はこのスマホに残るので、途中でページを閉じても続きからできます。鉄の道具は本体と磁石に近づけないでください。</p>
+    <div class="row">
+      <button id="mZero">ゼロ合わせ</button>
+      <button id="mRestart">最初から</button>
+    </div>
+    <p class="note">ゼロ合わせ：磁石を治具から外し、30cm 以上離してから押してください。測定を始める前と、高さを変えたときに押すのがおすすめです。</p>
+  </div>
+  <div class="card" style="margin-top:10px">
+    <div id="mProg" class="note">—</div>
+    <div id="mStep">—</div>
+    <div id="mSub">—</div>
+    <svg id="mGrid" viewBox="-45 -80 90 125"></svg>
+    <div class="row">
+      <button class="main" id="mRec" style="font-size:17px;padding:16px">記録</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="mBack">1つ戻る</button>
+      <button id="mSkip">とばす</button>
+    </div>
+    <div id="mLast">—</div>
+  </div>
+  <div class="card" style="margin-top:10px">
+    <div id="mCount" class="note" style="margin-top:0">記録 0 件</div>
+    <div class="row">
+      <button id="mSave">CSVを保存</button>
+      <button id="mCopy">CSVをコピー</button>
+    </div>
+    <div class="row" style="margin-top:8px"><button class="warn" id="mClear">記録を全部消す</button></div>
+  </div>
 </div>
 
 <h2>ファーム更新</h2>
@@ -322,6 +361,7 @@ async function openCdc(dev){
 }
 
 function setConnected(on){
+  if(typeof mEnable==='function') try{ mEnable(); }catch(_){}
   $('bDisconnect').disabled=!(on||wantConnected);
   if(!on){ $('settings').classList.add('off'); }
   refreshFlash();
@@ -349,6 +389,7 @@ async function afterOpen(){
   showCfg(r.cfg, r.saved);
   $('settings').classList.remove('off');
   setStatus(`接続中（ファーム ${ver.fw}）`,'ok');
+  mEnable();
   refreshFlash();
 }
 
@@ -649,6 +690,127 @@ $('bPico').onclick=async()=>{
 };
 $('bFlash').onclick=startFlash;
 
+
+/* ===================== 補正の測定 (ファーム v9 の ?raw / zero を使う) =====================
+ * 座標は本体の画面を上にして見たときの向き。x = 右が＋、y = 上 (本体の上の端の方) が＋。
+ * 原点はセンサーの中心 (ケースの下の端から 31.55mm、左右の真ん中)。
+ * 高さはケースの裏面から磁石の上面まで[mm]。治具の柱の数字と同じ。                       */
+const M_HEIGHTS = [10,20,30,40,50,60];
+const M_KEY = 'magscan_meas_v1';
+function mPointsS(){
+  const pts=[[0,0]];
+  [20,10,0,-10,-20].forEach((y,r)=>{ const xs=[-20,-10,0,10,20]; (r%2?xs.reverse():xs).forEach(x=>pts.push([x,y])); });
+  pts.push([0,30],[30,0],[0,-30],[-30,0]);
+  return pts;   // 中心は2回 (最初と途中) 測って、置き直しのばらつきを見る
+}
+const M_PLAN = [];
+for(const h of M_HEIGHTS) for(const [x,y] of mPointsS()) M_PLAN.push({pole:'S',h,x,y});
+for(const h of [20,40]) for(const [x,y] of [[0,0],[20,0],[-20,0],[0,20],[0,-20]]) M_PLAN.push({pole:'N',h,x,y});
+
+let mState = { idx:0, rows:[] };
+function mLoad(){ try{ const t=localStorage.getItem(M_KEY); if(t){ const v=JSON.parse(t); if(v&&Array.isArray(v.rows)) mState=v; } }catch(_){} }
+function mStore(){ try{ localStorage.setItem(M_KEY, JSON.stringify(mState)); }catch(_){} }
+
+function dirText(x,y){
+  const a=[];
+  if(x) a.push(`${x>0?'右':'左'} ${Math.abs(x)}mm`);
+  if(y) a.push(`${y>0?'上':'下'} ${Math.abs(y)}mm`);
+  return a.length? a.join('・') : '中心';
+}
+const SVGNS='http://www.w3.org/2000/svg';
+function mDraw(){
+  const g=$('mGrid'); g.innerHTML='';
+  const el=(t,a)=>{ const e=document.createElementNS(SVGNS,t); for(const k in a) e.setAttribute(k,a[k]); g.appendChild(e); return e; };
+  // 本体の外形 (画面の上が y＋。SVG は下向きが＋なので反転して描く)
+  el('rect',{x:-25,y:-66.45,width:50,height:98,rx:3,fill:'none',stroke:'#3a6f7a','stroke-width':0.8});
+  el('text',{x:0,y:-58,'font-size':5,fill:'#5d8f99','text-anchor':'middle'}).textContent='本体の上';
+  const holes=[]; for(const [x,y] of mPointsS()) if(!holes.some(h=>h[0]===x&&h[1]===y)) holes.push([x,y]);
+  const cur=M_PLAN[mState.idx];
+  for(const [x,y] of holes){
+    const on = cur && cur.x===x && cur.y===y;
+    el('circle',{cx:x,cy:-y,r:on?5:3.5,fill:on?(cur.pole==='S'?'#ff6b6b':'#5aa0ff'):'#2c323a',stroke:on?'#fff':'#4a525c','stroke-width':0.6});
+  }
+  el('line',{x1:-3,y1:0,x2:3,y2:0,stroke:'#16a0b8','stroke-width':0.5});
+  el('line',{x1:0,y1:-3,x2:0,y2:3,stroke:'#16a0b8','stroke-width':0.5});
+}
+function mShow(){
+  const n=M_PLAN.length, i=mState.idx, cur=M_PLAN[i];
+  $('mProg').textContent = `${Math.min(i+1,n)} / ${n}`;
+  if(!cur){ $('mStep').textContent='全部終わりました'; $('mSub').textContent='「CSVを保存」で書き出して、Claude に送ってください。'; $('mRec').disabled=true; }
+  else{
+    const prev=M_PLAN[i-1];
+    const change = !prev || prev.h!==cur.h || prev.pole!==cur.pole;
+    $('mStep').textContent = `高さ ${cur.h}mm ／ ${dirText(cur.x,cur.y)}`;
+    $('mSub').textContent = `磁石の${cur.pole==='S'?'S極':'N極'}を上にして台を置く` + (change? `（ここから柱 ${cur.h} に替える${prev&&prev.pole!==cur.pole?'・台の磁石を裏返す':''}）`:'');
+    $('mSub').style.color = change? '#f0c05a' : '#c9d1d9';
+    $('mRec').disabled=false;
+  }
+  $('mCount').textContent = `記録 ${mState.rows.length} 件`;
+  mDraw();
+}
+function mEnable(){
+  const v=parseInt(String(fwVersion||'').replace(/\D/g,''))||0;
+  $('meas').classList.toggle('off', !(link && v>=9));
+}
+const isRaw = j => j.ok===false || 'raw' in j;
+const isGeo = j => j.ok===false || ('geo' in j && !('raw' in j));
+
+$('mRec').onclick=async()=>{
+  const cur=M_PLAN[mState.idx]; if(!cur) return;
+  $('mRec').disabled=true; $('mLast').textContent='測っています…';
+  try{
+    const r=await request('?raw 32', isRaw, 6000);
+    if(!r.ok) throw new Error(r.err);
+    const w=r.raw;
+    const poleOk = cur.pole==='S' ? w.z<0 : w.z>0;
+    if(Math.abs(w.z)>=15 && !poleOk){
+      $('mLast').textContent=`Bz=${w.z}：磁石が逆向きのようです（${cur.pole}極を上に）。置き直してもう一度押してください`;
+      $('mLast').className='ng'; return;
+    }
+    mState.rows.push({ pole:cur.pole, h:cur.h, x:cur.x, y:cur.y, bx:w.x, by:w.y, bz:w.z, sx:w.sx, sy:w.sy, sz:w.sz, n:w.n,
+      gx:r.geo.x, gy:r.geo.y, gz:r.geo.z, fw:fwVersion, t:new Date().toISOString() });
+    mState.idx++; mStore();
+    $('mLast').className=''; $('mLast').textContent=`記録: Bx ${w.x} / By ${w.y} / Bz ${w.z} uT（ばらつき ${w.sx}/${w.sy}/${w.sz}）`;
+    log(`測定 ${cur.pole} 高さ${cur.h} (${cur.x},${cur.y}): ${w.x}, ${w.y}, ${w.z}`);
+  }catch(e){ $('mLast').className='ng'; $('mLast').textContent='測れませんでした: '+e.message; log('測定失敗: '+e.message,'ng'); }
+  finally{ mShow(); }
+};
+$('mBack').onclick=()=>{
+  if(mState.idx<=0) return;
+  mState.idx--;
+  const p=M_PLAN[mState.idx];
+  // その点の最後の記録を消す (やり直し用)
+  for(let k=mState.rows.length-1;k>=0;k--){ const r=mState.rows[k]; if(r.pole===p.pole&&r.h===p.h&&r.x===p.x&&r.y===p.y){ mState.rows.splice(k,1); break; } }
+  mStore(); $('mLast').className=''; $('mLast').textContent='1つ戻りました（その点の記録は消しました）'; mShow();
+};
+$('mSkip').onclick=()=>{ if(mState.idx<M_PLAN.length){ mState.idx++; mStore(); mShow(); } };
+$('mRestart').onclick=async()=>{
+  if(!await confirmDlg('最初の点に戻ります（記録は消しません）。よろしいですか？','最初から')) return;
+  mState.idx=0; mStore(); mShow();
+};
+$('mZero').onclick=async()=>{
+  if(!await confirmDlg('磁石を治具から外して 30cm 以上離しましたか？ 地磁気の基準を取り直します。','ゼロ合わせ')) return;
+  try{ const r=await request('zero', isGeo, 6000); if(!r.ok) throw new Error(r.err);
+       log(`ゼロ合わせ: 地磁気 ${r.geo.x}, ${r.geo.y}, ${r.geo.z} uT`,'ok'); $('mLast').className=''; $('mLast').textContent='ゼロ合わせをしました'; }
+  catch(e){ log('ゼロ合わせ失敗: '+e.message,'ng'); }
+};
+function mCsv(){
+  const cols=['pole','h','x','y','bx','by','bz','sx','sy','sz','n','gx','gy','gz','fw','t'];
+  return '# MAG-SCAN 補正測定。座標=画面を上にして右x+・上y+、原点=センサー中心、h=ケース裏面から磁石上面[mm]、B=地磁気を引いた値[uT]\n'
+    + cols.join(',')+'\n' + mState.rows.map(r=>cols.map(c=>r[c]).join(',')).join('\n')+'\n';
+}
+$('mSave').onclick=()=>{
+  const b=new Blob([mCsv()],{type:'text/csv'}), a=document.createElement('a');
+  a.href=URL.createObjectURL(b); a.download=`magscan_meas_${new Date().toISOString().slice(0,10)}.csv`; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000); log('CSVを保存しました','ok');
+};
+$('mCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(mCsv()); log('CSVをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
+$('mClear').onclick=async()=>{
+  if(!await confirmDlg(`記録 ${mState.rows.length} 件を全部消して、最初の点に戻ります。元に戻せません。よろしいですか？`,'全部消す')) return;
+  mState={idx:0,rows:[]}; mStore(); mShow(); log('測定の記録を消しました','mid');
+};
+mLoad();
+
 /* ===================== ボタン・その他 ===================== */
 $('bConnect').onclick=connect;
 $('bDisconnect').onclick=async()=>{ await disconnect(); log('切断'); };
@@ -662,6 +824,7 @@ if('usb' in navigator) navigator.usb.addEventListener('disconnect',e=>{
 if('usb' in navigator) navigator.usb.addEventListener('connect',()=>{ if(wantConnected && !link && !flashing) startReconnect(); });
 
 buildForm();
+mShow(); mEnable();
 log(('usb' in navigator) ? '準備完了。「本体に接続」を押してください。' : 'このブラウザには WebUSB がありません（Android の Chrome で開いてください）', ('usb' in navigator)?'':'ng');
 refreshFlash();
 </script>
