@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG-SCAN ファーム書き込み v1</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0 auto; background:#121417; color:#e6e6e6; font-family: system-ui, sans-serif;
+         padding:14px 12px 40px; max-width:520px; }
+  h1 { font-size:17px; margin:4px 0 12px; }
+  h2 { font-size:13px; color:#9aa3ad; margin:18px 0 6px; font-weight:600; }
+  .card { background:#1b1f24; border:1px solid #2c323a; border-radius:10px; padding:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  button { flex:1; min-width:120px; font-size:15px; padding:12px 8px; border-radius:9px;
+           border:1px solid #3a424c; background:#262c33; color:#eee; }
+  button.main { background:#0a5566; border-color:#16a0b8; }
+  button.warn { background:#5a2a14; border-color:#c0602a; }
+  button:disabled { opacity:.4; }
+  input[type=file] { width:100%; font-size:14px; color:#ccc; }
+  .ok { color:#5fd38a; } .ng { color:#ff6b6b; } .mid { color:#f0c05a; }
+  #status { font-size:15px; font-weight:600; margin:8px 0; }
+  .bar { height:14px; background:#0b0d0f; border:1px solid #2c323a; border-radius:7px; overflow:hidden; }
+  .bar > div { height:100%; width:0; background:#16a0b8; transition: width .15s; }
+  #info { font-size:13px; color:#c9d1d9; line-height:1.6; margin-top:8px; }
+  #log { background:#0b0d0f; border:1px solid #2c323a; border-radius:8px; padding:8px;
+         font: 12px/1.5 ui-monospace, monospace; height:220px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .note { font-size:12px; color:#8a939d; line-height:1.6; }
+  .dlg { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; align-items:center; justify-content:center; padding:20px; }
+  .dlg .card { max-width:420px; }
+</style>
+</head>
+<body>
+<h1>MAG-SCAN ファーム書き込み v1</h1>
+
+<div class="card">
+  <b>1. UF2ファイルを選ぶ</b>
+  <input type="file" id="file" accept=".uf2,application/octet-stream" style="margin-top:8px">
+  <div id="info">まだ選ばれていません</div>
+</div>
+
+<h2>2. 本体を書き込みモードにしてつなぐ</h2>
+<div class="card">
+  <p class="note" style="margin-top:0">本体の画面が UPDATE / BOOTSEL の状態で、USBでつないでください（接続テストのページの「書き込みモードへ」で切り替えられます）。Android の「フォーマット」の通知は無視してください。</p>
+  <div class="row">
+    <button id="bConnect">書き込み口に接続</button>
+  </div>
+</div>
+
+<h2>3. 書き込む</h2>
+<div class="card">
+  <div class="row"><button class="warn" id="bFlash" disabled>書き込む</button></div>
+  <div id="status">待機中</div>
+  <div class="bar"><div id="prog"></div></div>
+  <p class="note">途中でUSBが切れても、自動でつなぎ直して最初からやり直します（最大3回）。<br>
+  起動に必要な先頭部分は最後に書くので、途中で止まっても本体は次に電源を入れたとき自動で書き込みモードになり、もう一度書き込めます。</p>
+</div>
+
+<h2>ログ</h2>
+<div id="log"></div>
+<div class="row" style="margin-top:8px">
+  <button id="bCopy">ログをコピー</button>
+  <button id="bClear">ログを消す</button>
+</div>
+
+<div class="dlg" id="dlg"><div class="card">
+  <p style="margin-top:0" id="dlgText"></p>
+  <div class="row"><button id="dNo">やめる</button><button class="warn" id="dYes">書き込む</button></div>
+</div></div>
+
+<script>
+/* ===== 定数 ===== */
+const VID_RP = 0x2E8A;
+const FLASH_BASE = 0x10000000, FLASH_SIZE_MAX = 16*1024*1024;
+const PAGE = 256, SECTOR = 4096;
+const FAMILY_RP2040 = 0xe48bff56;
+const UF2_MAGIC0 = 0x0A324655, UF2_MAGIC1 = 0x9E5D5157, UF2_MAGIC_END = 0x0AB16F30;
+const UF2_FLAG_NOT_MAIN = 0x00000001, UF2_FLAG_FAMILY = 0x00002000;
+const MAX_ATTEMPTS = 3;
+
+/* PICOBOOT: 32バイトのコマンド → (データ段) → 逆向き0バイトのACK */
+const MAGIC = 0x431fd10b;
+const CMD = { EXCLUSIVE:0x01, REBOOT:0x02, FLASH_ERASE:0x03, READ:0x84, WRITE:0x05, EXIT_XIP:0x06, ENTER_CMD_XIP:0x07 };
+const STATUS_TEXT = {0:'OK',1:'不明なコマンド',2:'コマンドの形式が不正',3:'転送の長さが不正',4:'アドレスが不正',
+  5:'アドレスの境界が不正',6:'操作が禁止されている',7:'中断された',8:'ROMの内部エラー',9:'アクセス権がない'};
+
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+let image = null;      // {pages: Map(addr->Uint8Array(256)), sectors:[addr...], lo, hi, bytes}
+let dev=null, itf=-1, epIn=-1, epOut=-1, token=1;
+let busy=false;
+
+function ts(){ return new Date().toTimeString().slice(0,8); }
+function log(m,c){ const s=document.createElement('span'); if(c) s.className=c; s.textContent=`[${ts()}] ${m}\n`; logEl.appendChild(s); logEl.scrollTop=logEl.scrollHeight; }
+function setStatus(t,c){ const e=$('status'); e.textContent=t; e.className=c||''; }
+function setProg(f){ $('prog').style.width = Math.round(f*100)+'%'; }
+function hex8(n){ return '0x'+(n>>>0).toString(16).padStart(8,'0'); }
+function refresh(){ $('bFlash').disabled = !(image && dev) || busy; $('bConnect').disabled = busy; }
+
+/* ===== UF2 の読み込み ===== */
+function parseUf2(buf){
+  const u8=new Uint8Array(buf), v=new DataView(buf);
+  if(u8.length%512) throw new Error('UF2の大きさが512の倍数ではありません');
+  const pages=new Map(); let families=new Set();
+  for(let o=0;o<u8.length;o+=512){
+    if(v.getUint32(o,true)!==UF2_MAGIC0 || v.getUint32(o+4,true)!==UF2_MAGIC1 || v.getUint32(o+508,true)!==UF2_MAGIC_END)
+      throw new Error(`${o/512}番目のブロックがUF2ではありません`);
+    const flags=v.getUint32(o+8,true), addr=v.getUint32(o+12,true), size=v.getUint32(o+16,true);
+    if(flags & UF2_FLAG_NOT_MAIN) continue;
+    if(flags & UF2_FLAG_FAMILY) families.add(v.getUint32(o+28,true));
+    if(size!==PAGE || addr%PAGE) throw new Error(`${hex8(addr)}: 256バイト単位ではないブロックがあります`);
+    if(addr<FLASH_BASE || addr+size>FLASH_BASE+FLASH_SIZE_MAX) throw new Error(`${hex8(addr)}: フラッシュの範囲外です`);
+    pages.set(addr, u8.slice(o+32, o+32+size));
+  }
+  if(!pages.size) throw new Error('書き込むデータがありません');
+  if(families.size && !families.has(FAMILY_RP2040)) throw new Error('RP2040用のUF2ではありません');
+  if(!pages.has(FLASH_BASE)) throw new Error('先頭(0x10000000)のデータがありません。起動できないファームです');
+  const addrs=[...pages.keys()].sort((a,b)=>a-b);
+  const sectors=[...new Set(addrs.map(a=>a - (a%SECTOR)))].sort((a,b)=>a-b);
+  return { pages, addrs, sectors, lo:addrs[0], hi:addrs[addrs.length-1]+PAGE, bytes:pages.size*PAGE, family: families.has(FAMILY_RP2040) };
+}
+
+$('file').onchange = async e=>{
+  image=null; refresh();
+  const f=e.target.files[0]; if(!f) return;
+  try{
+    image=parseUf2(await f.arrayBuffer());
+    $('info').innerHTML='';
+    $('info').append(`${f.name}（${(f.size/1024).toFixed(1)} KB）`, document.createElement('br'),
+      `書き込む量 ${(image.bytes/1024).toFixed(1)} KB／${image.addrs.length} ページ／消去 ${image.sectors.length} セクター`, document.createElement('br'),
+      `範囲 ${hex8(image.lo)}〜${hex8(image.hi)}${image.family?'（RP2040用）':'（機種の印なし）'}`);
+    $('info').className='ok';
+    log(`UF2を読み込み: ${f.name} ${image.addrs.length}ページ`,'ok');
+  }catch(err){ $('info').textContent='このファイルは使えません: '+err.message; $('info').className='ng'; log('UF2エラー: '+err.message,'ng'); }
+  refresh();
+};
+
+/* ===== PICOBOOT ===== */
+function makeCmd(id, args, transferLen){
+  const b=new ArrayBuffer(32), v=new DataView(b);
+  v.setUint32(0,MAGIC,true); v.setUint32(4,token++,true);
+  v.setUint8(8,id); v.setUint8(9,args.length); v.setUint16(10,0,true);
+  v.setUint32(12,transferLen,true); new Uint8Array(b,16,16).set(args);
+  return b;
+}
+function u32s(...vals){ const b=new Uint8Array(vals.length*4), v=new DataView(b.buffer); vals.forEach((x,i)=>v.setUint32(i*4,x>>>0,true)); return b; }
+async function resetInterface(){ await dev.controlTransferOut({requestType:'vendor',recipient:'interface',request:0x41,value:0,index:itf}); }
+async function cmdStatus(){ const r=await dev.controlTransferIn({requestType:'vendor',recipient:'interface',request:0x42,value:0,index:itf},16);
+  return { status:r.data.getUint32(4,true), cmd:r.data.getUint8(8) }; }
+async function check(r, what){ if(r.status!=='ok') throw new Error(`${what}: USB転送 ${r.status}`); }
+async function cmdNoData(id,args,what){
+  await check(await dev.transferOut(epOut, makeCmd(id,args,0)), what);
+  await check(await dev.transferIn(epIn, 64), what+'(ACK)');
+}
+async function cmdOut(id,args,data,what){
+  await check(await dev.transferOut(epOut, makeCmd(id,args,data.length)), what);
+  await check(await dev.transferOut(epOut, data), what+'(データ)');
+  await check(await dev.transferIn(epIn, 64), what+'(ACK)');
+}
+async function cmdIn(id,args,len,what){
+  await check(await dev.transferOut(epOut, makeCmd(id,args,len)), what);
+  const r=await dev.transferIn(epIn, len); await check(r, what+'(データ)');
+  await check(await dev.transferOut(epOut, new Uint8Array(0)), what+'(ACK)');
+  return new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+}
+
+async function openDevice(d){
+  await d.open();
+  if(!d.configuration) await d.selectConfiguration(1);
+  itf=-1;
+  for(const i of d.configuration.interfaces){
+    const a=i.alternates[0];
+    if(a.interfaceClass===0xFF && a.endpoints.length===2){
+      itf=i.interfaceNumber;
+      epIn=a.endpoints.find(e=>e.direction==='in').endpointNumber;
+      epOut=a.endpoints.find(e=>e.direction==='out').endpointNumber;
+    }
+  }
+  if(itf<0){ await d.close(); throw new Error('書き込み口(PICOBOOT)がありません。本体が書き込みモードか確認してください'); }
+  await d.claimInterface(itf);
+  dev=d;
+  await resetInterface();
+  log(`書き込み口に接続: ${d.productName||'?'}`,'ok');
+}
+
+async function connectPicker(){
+  try{
+    const d=await navigator.usb.requestDevice({ filters:[{ vendorId:VID_RP }] });
+    await openDevice(d);
+    setStatus('書き込み口に接続しました','ok');
+  }catch(e){ dev=null; setStatus('接続できませんでした','ng'); log(`接続失敗: ${e.name}: ${e.message}`,'ng'); }
+  refresh();
+}
+
+/* 一度許可した本体へ、選択画面なしでつなぎ直す */
+async function reconnect(timeoutMs=15000){
+  const t0=Date.now();
+  while(Date.now()-t0 < timeoutMs){
+    const list=(await navigator.usb.getDevices()).filter(d=>d.vendorId===VID_RP);
+    for(const d of list){
+      try{ await openDevice(d); return true; }catch(e){ try{ await d.close(); }catch(_){} }
+    }
+    await new Promise(r=>setTimeout(r,700));
+  }
+  return false;
+}
+
+/* ===== 書き込み本体 ===== */
+async function flashOnce(){
+  const sectors=image.sectors, addrs=image.addrs;
+  const total = sectors.length + addrs.length*2;   // 消去 + 書き込み + 照合
+  let done=0; const step=()=>setProg(++done/total);
+
+  await cmdNoData(CMD.EXCLUSIVE, new Uint8Array([1]), '占有');
+  await cmdNoData(CMD.EXIT_XIP, new Uint8Array(0), 'XIP解除');
+
+  setStatus('消去中…','mid');
+  for(const s of sectors){ await cmdNoData(CMD.FLASH_ERASE, u32s(s, SECTOR), `消去 ${hex8(s)}`); step(); }
+  log(`消去完了: ${sectors.length}セクター`);
+
+  /* 後ろから書く。先頭ページ(起動用)は最後 → 途中で止まっても起動せず書き込みモードに戻る */
+  setStatus('書き込み中…','mid');
+  const order=[...addrs].reverse();
+  for(const a of order){ await cmdOut(CMD.WRITE, u32s(a, PAGE), image.pages.get(a), `書き込み ${hex8(a)}`); step(); }
+  log(`書き込み完了: ${order.length}ページ`);
+
+  setStatus('照合中…','mid');
+  await cmdNoData(CMD.ENTER_CMD_XIP, new Uint8Array(0), 'XIP開始');
+  for(const a of addrs){
+    const got=await cmdIn(CMD.READ, u32s(a, PAGE), PAGE, `読み返し ${hex8(a)}`);
+    const want=image.pages.get(a);
+    for(let i=0;i<PAGE;i++) if(got[i]!==want[i]) throw new Error(`照合エラー ${hex8(a+i)}: 書いた値と違います`);
+    step();
+  }
+  log('照合OK: 書いた内容と一致しました','ok');
+
+  await cmdNoData(CMD.REBOOT, u32s(0, 0, 500), '再起動');
+}
+
+async function startFlash(){
+  busy=true; refresh(); setProg(0);
+  for(let attempt=1; attempt<=MAX_ATTEMPTS; attempt++){
+    try{
+      log(`書き込み開始（${attempt}回目）`);
+      await flashOnce();
+      setProg(1); setStatus('完了しました。本体が再起動します','ok');
+      log('完了。本体が新しいファームで起動すれば成功です。','ok');
+      try{ await dev.close(); }catch(_){}
+      dev=null; busy=false; refresh(); return;
+    }catch(e){
+      log(`中断: ${e.message}`,'ng');
+      try{ const st=await cmdStatus(); log(`本体の状態: ${STATUS_TEXT[st.status]||st.status}`,'mid'); }catch(_){}
+      try{ await dev.close(); }catch(_){}
+      dev=null;
+      if(attempt===MAX_ATTEMPTS) break;
+      setStatus('つなぎ直しています…','mid'); log('つなぎ直して最初からやり直します','mid');
+      if(!await reconnect()){ log('つなぎ直せませんでした','ng'); break; }
+    }
+  }
+  setStatus('書き込めませんでした','ng');
+  log('USBを挿し直して「書き込み口に接続」からやり直してください。本体は書き込みモードのまま待っています（電源を入れ直しても書き込みモードになります）。','mid');
+  busy=false; refresh();
+}
+
+/* ===== ボタン ===== */
+$('bConnect').onclick=connectPicker;
+$('bFlash').onclick=()=>{
+  $('dlgText').textContent=`本体のファームを「${$('file').files[0].name}」に書き換えます。書き込み中はUSBを抜かないでください。よろしいですか？`;
+  $('dlg').style.display='flex';
+};
+$('dNo').onclick=()=>{ $('dlg').style.display='none'; };
+$('dYes').onclick=()=>{ $('dlg').style.display='none'; startFlash(); };
+$('bClear').onclick=()=>{ logEl.textContent=''; };
+$('bCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(logEl.textContent); log('ログをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
+if('usb' in navigator) navigator.usb.addEventListener('disconnect',e=>{
+  if(dev && e.device===dev){ log('USBが外れました','mid'); if(!busy){ dev=null; setStatus('未接続'); refresh(); } }
+});
+log(('usb' in navigator) ? '準備完了。UF2ファイルを選び、書き込みモードの本体につないでください。' : 'このブラウザには WebUSB がありません','');
+refresh();
+</script>
+</body>
+</html>
