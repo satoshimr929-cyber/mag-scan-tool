@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG-SCAN 接続テスト v1</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#121417; color:#e6e6e6; font-family: system-ui, sans-serif;
+         padding:14px 12px 40px; max-width:520px; margin:0 auto; }
+  h1 { font-size:17px; margin:4px 0 12px; letter-spacing:.03em; }
+  h2 { font-size:13px; color:#9aa3ad; margin:18px 0 6px; font-weight:600; }
+  .card { background:#1b1f24; border:1px solid #2c323a; border-radius:10px; padding:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  button { flex:1; min-width:120px; font-size:15px; padding:12px 8px; border-radius:9px;
+           border:1px solid #3a424c; background:#262c33; color:#eee; }
+  button.main { background:#0a5566; border-color:#16a0b8; }
+  button.warn { background:#5a2a14; border-color:#c0602a; }
+  button:disabled { opacity:.4; }
+  .kv { display:grid; grid-template-columns: auto 1fr; gap:4px 10px; font-size:13px; }
+  .kv b { color:#9aa3ad; font-weight:500; }
+  .ok { color:#5fd38a; } .ng { color:#ff6b6b; } .mid { color:#f0c05a; }
+  #status { font-size:15px; font-weight:600; margin-bottom:8px; }
+  #log { background:#0b0d0f; border:1px solid #2c323a; border-radius:8px; padding:8px;
+         font: 12px/1.5 ui-monospace, monospace; height:220px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  input[type=text] { flex:3; min-width:0; font-size:15px; padding:10px; border-radius:8px;
+         border:1px solid #3a424c; background:#0b0d0f; color:#eee; }
+  .note { font-size:12px; color:#8a939d; line-height:1.6; }
+  .dlg { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; align-items:center; justify-content:center; padding:20px; }
+  .dlg .card { max-width:420px; }
+</style>
+</head>
+<body>
+<h1>MAG-SCAN 接続テスト v1</h1>
+
+<div class="card">
+  <div id="status">未接続</div>
+  <div class="row">
+    <button class="main" id="bConnect">接続</button>
+    <button id="bDisconnect" disabled>切断</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button id="bSerial">Web Serialで接続</button>
+    <button id="bUsb">USB直接(WebUSB)で接続</button>
+  </div>
+</div>
+
+<h2>送信</h2>
+<div class="card">
+  <div class="row">
+    <input type="text" id="tx" placeholder="送る文字">
+    <button id="bSend" disabled style="flex:1">送信</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button class="warn" id="bBoot" disabled>書き込みモードへ（!boot!）</button>
+  </div>
+  <p class="note">v5 は「!boot!」を受け取ると画面に UPDATE / BOOTSEL を出し、書き込みモード（RPI-RP2）に入ります。そのあと Android のファイルアプリに RPI-RP2 が出るかを見てください。</p>
+</div>
+
+<h2>環境</h2>
+<div class="card kv" id="env"></div>
+
+<h2>ログ</h2>
+<div id="log"></div>
+<div class="row" style="margin-top:8px">
+  <button id="bCopy">ログをコピー</button>
+  <button id="bClear">ログを消す</button>
+</div>
+<p class="note">うまくいかないときは「ログをコピー」して、そのまま Claude に貼ってください。</p>
+
+<div class="dlg" id="dlg"><div class="card">
+  <p style="margin-top:0">本体を書き込みモードにします。画面が UPDATE になり、本体は通常の動作を止めます。よろしいですか？</p>
+  <div class="row"><button id="dNo">やめる</button><button class="warn" id="dYes">書き込みモードへ</button></div>
+</div></div>
+
+<script>
+const VID_RP = 0x2E8A;          // Raspberry Pi (Arduino-Pico の USB VID)
+const BAUD = 115200;
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+let link = null;                // {kind, write(Uint8Array), close()}
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function ts(){ const d=new Date(); return d.toTimeString().slice(0,8); }
+function log(msg, cls){ const s=document.createElement('span'); if(cls) s.className=cls;
+  s.textContent=`[${ts()}] ${msg}\n`; logEl.appendChild(s); logEl.scrollTop=logEl.scrollHeight; }
+function rx(text){ log('受信: ' + JSON.stringify(text), 'ok'); }
+function setStatus(t, cls){ const e=$('status'); e.textContent=t; e.className=cls||''; }
+function setConnected(on){
+  $('bDisconnect').disabled=!on; $('bSend').disabled=!on; $('bBoot').disabled=!on;
+  $('bConnect').disabled=on; $('bSerial').disabled=on; $('bUsb').disabled=on;
+}
+
+/* ---------- 環境チェック ---------- */
+function allows(f){ try{ const p=document.permissionsPolicy||document.featurePolicy; return p? p.allowsFeature(f) : '不明'; }catch(e){ return '不明'; } }
+function showEnv(){
+  const items = [
+    ['Web Serial', 'serial' in navigator],
+    ['WebUSB', 'usb' in navigator],
+    ['安全な接続(https)', window.isSecureContext],
+    ['ページ枠で serial 許可', allows('serial')],
+    ['ページ枠で usb 許可', allows('usb')],
+    ['枠の中で表示', window.top !== window.self],
+    ['ブラウザ', navigator.userAgent],
+  ];
+  const env=$('env'); env.innerHTML='';
+  for(const [k,v] of items){
+    const b=document.createElement('b'); b.textContent=k;
+    const s=document.createElement('span');
+    s.textContent = v===true?'あり': v===false?'なし': String(v);
+    s.className = v===true?'ok': v===false?'ng':'';
+    env.append(b,s);
+  }
+  for(const [k,v] of items) if(k!=='ブラウザ') log(`環境 ${k}: ${v}`);
+}
+
+/* ---------- Web Serial ---------- */
+async function connectSerial(){
+  if(!('serial' in navigator)) throw new Error('このブラウザには Web Serial がありません');
+  log('Web Serial: 機器の選択を表示');
+  const port = await navigator.serial.requestPort({ filters:[{ usbVendorId: VID_RP }] });
+  await port.open({ baudRate: BAUD });
+  try { await port.setSignals({ dataTerminalReady:true, requestToSend:true }); } catch(e){ log('DTRの設定に失敗(続行): '+e.message,'mid'); }
+  const writer = port.writable.getWriter();
+  let reader = port.readable.getReader(), alive = true;
+  (async()=>{ try{ while(alive){ const {value,done}=await reader.read(); if(done) break; if(value) rx(dec.decode(value)); } }
+              catch(e){ if(alive) log('受信エラー: '+e.message,'ng'); } })();
+  return { kind:'Web Serial',
+    write: d => writer.write(d),
+    close: async()=>{ alive=false; try{ await reader.cancel(); }catch(e){} reader.releaseLock(); writer.releaseLock(); await port.close(); } };
+}
+
+/* ---------- WebUSB で CDC-ACM を直接扱う ---------- */
+async function connectUsb(){
+  if(!('usb' in navigator)) throw new Error('このブラウザには WebUSB がありません');
+  log('WebUSB: 機器の選択を表示');
+  const dev = await navigator.usb.requestDevice({ filters:[{ vendorId: VID_RP }] });
+  log(`選択: ${dev.productName||'?'} (VID ${dev.vendorId.toString(16)} / PID ${dev.productId.toString(16)})`);
+  await dev.open();
+  if(!dev.configuration) await dev.selectConfiguration(1);
+  let ctrl=null, data=null;
+  for(const itf of dev.configuration.interfaces){
+    const a=itf.alternates[0];
+    log(`インターフェース ${itf.interfaceNumber}: class ${a.interfaceClass}`);
+    if(a.interfaceClass===2 && !ctrl) ctrl=itf;
+    if(a.interfaceClass===10 && !data) data=itf;
+  }
+  if(!data) throw new Error('CDCデータのインターフェースが見つかりません');
+  if(ctrl){ try{ await dev.claimInterface(ctrl.interfaceNumber); log('制御インターフェースを確保'); }
+            catch(e){ log('制御インターフェースを確保できず(続行): '+e.message,'mid'); } }
+  await dev.claimInterface(data.interfaceNumber);
+  log('データインターフェースを確保', 'ok');
+  const eps=data.alternates[0].endpoints;
+  const epIn=eps.find(e=>e.direction==='in').endpointNumber;
+  const epOut=eps.find(e=>e.direction==='out').endpointNumber;
+  const idx = ctrl? ctrl.interfaceNumber : 0;
+  // SET_LINE_CODING 115200 8N1 (1200 にすると書き込みモードに入るので注意)
+  const lc=new ArrayBuffer(7), v=new DataView(lc); v.setUint32(0,BAUD,true); v.setUint8(4,0); v.setUint8(5,0); v.setUint8(6,8);
+  try{ await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:idx}, lc); }
+  catch(e){ log('通信速度の設定に失敗(続行): '+e.message,'mid'); }
+  // SET_CONTROL_LINE_STATE DTR=1 RTS=1
+  try{ await dev.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x03,index:idx}); }
+  catch(e){ log('DTRの設定に失敗(続行): '+e.message,'mid'); }
+  let alive=true;
+  (async()=>{ while(alive){ try{ const r=await dev.transferIn(epIn,64); if(r.data&&r.data.byteLength) rx(dec.decode(r.data)); }
+                            catch(e){ if(alive) log('受信エラー: '+e.message,'ng'); break; } } })();
+  return { kind:'WebUSB',
+    write: d => dev.transferOut(epOut, d),
+    close: async()=>{ alive=false; try{ await dev.close(); }catch(e){} } };
+}
+
+/* ---------- 共通 ---------- */
+async function doConnect(method){
+  try{
+    setStatus('接続中…','mid');
+    if(method==='serial') link=await connectSerial();
+    else if(method==='usb') link=await connectUsb();
+    else link = ('serial' in navigator) ? await connectSerial() : await connectUsb();
+    setStatus(`接続しました（${link.kind}）`,'ok'); log(`接続成功: ${link.kind}`,'ok'); setConnected(true);
+  }catch(e){
+    link=null; setStatus('接続できませんでした','ng'); log(`接続失敗: ${e.name}: ${e.message}`,'ng'); setConnected(false);
+  }
+}
+async function send(text){
+  if(!link) return;
+  try{ await link.write(enc.encode(text)); log('送信: '+JSON.stringify(text)); }
+  catch(e){ log('送信失敗: '+e.message,'ng'); }
+}
+
+$('bConnect').onclick = ()=>doConnect('auto');
+$('bSerial').onclick  = ()=>doConnect('serial');
+$('bUsb').onclick     = ()=>doConnect('usb');
+$('bDisconnect').onclick = async()=>{ try{ await link.close(); }catch(e){} link=null; setConnected(false); setStatus('未接続'); log('切断'); };
+$('bSend').onclick = ()=>{ const t=$('tx').value; if(t) send(t+'\n'); };
+$('bBoot').onclick = ()=>{ $('dlg').style.display='flex'; };
+$('dNo').onclick = ()=>{ $('dlg').style.display='none'; };
+$('dYes').onclick = async()=>{ $('dlg').style.display='none'; await send('!boot!');
+  log('本体が書き込みモードに入ると、接続は切れます（正常）。ファイルアプリで RPI-RP2 を探してください。','mid'); };
+$('bClear').onclick = ()=>{ logEl.textContent=''; };
+$('bCopy').onclick = async()=>{ try{ await navigator.clipboard.writeText(logEl.textContent); log('ログをコピーしました','ok'); }
+                                catch(e){ log('コピーできませんでした。ログを長押しして選択してください','mid'); } };
+
+if('serial' in navigator) navigator.serial.addEventListener('disconnect', ()=>{ log('USBが外れました','mid'); link=null; setConnected(false); setStatus('未接続'); });
+if('usb' in navigator) navigator.usb.addEventListener('disconnect', ()=>{ if(link&&link.kind==='WebUSB'){ log('USBが外れました','mid'); link=null; setConnected(false); setStatus('未接続'); } });
+
+showEnv();
+log('準備完了。本体をUSBでつないで「接続」を押してください。');
+</script>
+</body>
+</html>
