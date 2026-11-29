@@ -4,6 +4,7 @@ MAG-SCAN 本体をスマホ（Android の Chrome）から USB で操作するた
 GitHub Pages で公開しています。
 
 - `index.html` : ツールの入口
+- `settings.html` : 設定（WebUSB で本体の USB シリアルにつなぎ、表示・LED・色・感度・音を読み書きする。ファーム更新も同じページでできる。本体ファーム v6 以降）
 - `connect_test.html` : 接続テスト（Web Serial / WebUSB で本体とつながるかの確認、書き込みモードへの切り替え）
 - `flash.html` : ファーム書き込み（UF2 を WebUSB の PICOBOOT で書き込む。消去→後ろから書き込み→照合→再起動）
 - `picoboot_test.html` : 書き込み口テスト（書き込みモードの本体の PICOBOOT に WebUSB でつながるかの確認。読むだけ）
