@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN 設定 v4</title>
+<title>MAG-SCAN 設定 v5</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -53,7 +53,7 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN 設定 v4</h1>
+<h1>MAG-SCAN 設定 v5</h1>
 <div class="note" id="pageDate" style="margin:-8px 0 10px">更新日 2026-11-30</div>
 
 <div class="card">
@@ -170,7 +170,7 @@ const SCHEMA = [
   { g:'表示', items:[
     { k:'show_h',   t:'sw', l:'H（床からの高さ）' },
     { k:'show_ut',  t:'sw', l:'磁束（uT）' },
-    { k:'show_d',   t:'sw', l:'D（磁石までの深さ）' },
+    { k:'show_d',   t:'sw', l:'D（磁石までの深さ）', n:'本体ファーム v10 からは、ケースの裏面から磁石までの深さ' },
     { k:'show_bar', t:'sw', l:'磁束のバー' },
     { k:'show_bat', t:'sw', l:'電池' },
     { k:'show_ms',  t:'sw', l:'M（スケール）と SND' },
@@ -190,11 +190,16 @@ const SCHEMA = [
     { k:'col_line',  t:'col', l:'中心の縦横の列' },
     { k:'col_other', t:'col', l:'それ以外' },
   ]},
+  { g:'磁石', items:[
+    { k:'pol', t:'sel', l:'磁石の極', o:[[0,'自動'],[1,'S極に固定'],[2,'N極に固定']],
+      n:'自動は磁束の向きで決めます。浅い所で横に大きく離れると反対側を指すことがあるので、使う磁石の極が決まっているなら固定がおすすめ（本体ファーム v10 以降）。ゼロ合わせは本体のボタンのダブルクリックでもできます' },
+  ]},
   { g:'感度', items:[
-    { k:'center_zone', t:'rng', l:'中心の判定範囲',   min:5,  max:60,  step:1, u:'px', n:'広いほど中心のLEDが点きやすい' },
-    { k:'led_min_ut',  t:'rng', l:'全消灯のしきい値', min:0,  max:500, step:5, u:'uT', n:'磁束がこれ未満のときはLEDを全部消す' },
+    { k:'center_zone', t:'rng', l:'中心の判定範囲',   min:5,  max:60,  step:1, u:'px', n:'広いほど中心のLEDが点きやすい。LEDの間隔と同じ値（初期値30）で、中心から前後1マス分' },
+    { k:'led_min_ut',  t:'rng', l:'全消灯のしきい値', min:0,  max:500, step:5, u:'uT', n:'磁束がこれ未満のときは磁石なしとしてLEDを全部消す' },
     { k:'hyst',        t:'rng', l:'ヒステリシス',     min:0,  max:15,  step:1, u:'px', n:'大きいほど隣のLEDへ移りにくい（ちらつき防止）' },
-    { k:'scale0',      t:'sel', l:'起動時のスケール', o:[[0,'Low'],[1,'Mid'],[2,'High']] },
+    { k:'scale0',      t:'sel', l:'起動時のスケール', o:[[0,'Low（1マス 10mm）'],[1,'Mid（1マス 5mm）'],[2,'High（1マス 2.5mm）']],
+      n:'1マスの距離は本体ファーム v10 以降' },
   ]},
   { g:'音', items:[
     { k:'buzzer',    t:'sw',  l:'ブザー' },
