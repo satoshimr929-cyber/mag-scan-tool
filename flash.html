@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN ファーム書き込み v1</title>
+<title>MAG-SCAN ファーム書き込み v2</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -32,7 +32,8 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN ファーム書き込み v1</h1>
+<h1>MAG-SCAN ファーム書き込み v2</h1>
+<div class="note" style="margin:-8px 0 10px">更新日 2026-11-30</div>
 
 <div class="card">
   <b>1. UF2ファイルを選ぶ</b>
@@ -42,8 +43,9 @@
 
 <h2>2. 本体を書き込みモードにしてつなぐ</h2>
 <div class="card">
-  <p class="note" style="margin-top:0">本体の画面が UPDATE / BOOTSEL の状態で、USBでつないでください（接続テストのページの「書き込みモードへ」で切り替えられます）。Android の「フォーマット」の通知は無視してください。</p>
+  <p class="note" style="margin-top:0">ふつうに動いている本体なら「書き込みモードへ」を押して本体を選んでください。書き込みモードに切り替えて、そのまま書き込み口につなぎます。初めてのときは、続けて「書き込み口に接続」を押して「RP2 Boot」を選んでください。<br>本体の画面がすでに UPDATE の状態なら「書き込み口に接続」だけで構いません。Android の「フォーマット」の通知は無視してください。</p>
   <div class="row">
+    <button class="main" id="bBoot">書き込みモードへ</button>
     <button id="bConnect">書き込み口に接続</button>
   </div>
 </div>
@@ -96,7 +98,7 @@ function log(m,c){ const s=document.createElement('span'); if(c) s.className=c; 
 function setStatus(t,c){ const e=$('status'); e.textContent=t; e.className=c||''; }
 function setProg(f){ $('prog').style.width = Math.round(f*100)+'%'; }
 function hex8(n){ return '0x'+(n>>>0).toString(16).padStart(8,'0'); }
-function refresh(){ $('bFlash').disabled = !(image && dev) || busy; $('bConnect').disabled = busy; }
+function refresh(){ $('bFlash').disabled = !(image && dev) || busy; $('bConnect').disabled = busy; $('bBoot').disabled = busy; }
 
 /* ===== UF2 の読み込み ===== */
 function parseUf2(buf){
@@ -193,6 +195,57 @@ async function connectPicker(){
   refresh();
 }
 
+/* ===== 書き込みモードへ (USBシリアルで合図を送る) =====
+ * ファーム v6 以降 : "!pboot!" … ドライブを出さず書き込み口だけ (Android 向き)
+ * ファーム v5      : "!boot!"  … ドライブ (RPI-RP2) あり。?ver に返事がないので見分ける */
+async function sendBootCommand(){
+  let d;
+  try{ d=await navigator.usb.requestDevice({ filters:[{ vendorId:VID_RP }] }); }
+  catch(e){ log(`選ばれませんでした: ${e.message}`,'mid'); return; }
+  busy=true; refresh();
+  try{
+    await d.open();
+    if(!d.configuration) await d.selectConfiguration(1);
+    let ctrl=null, data=null, pico=false;
+    for(const i of d.configuration.interfaces){
+      const a=i.alternates[0];
+      if(a.interfaceClass===2 && !ctrl) ctrl=i;
+      if(a.interfaceClass===10 && !data) data=i;
+      if(a.interfaceClass===0xFF && a.endpoints.length===2) pico=true;
+    }
+    if(!data){
+      await d.close();
+      if(pico){ await openDevice(d); setStatus('すでに書き込みモードです。書き込み口に接続しました','ok'); return; }
+      throw new Error('USBシリアルが見つかりません');
+    }
+    if(ctrl){ try{ await d.claimInterface(ctrl.interfaceNumber); }catch(_){} }
+    await d.claimInterface(data.interfaceNumber);
+    const eps=data.alternates[0].endpoints;
+    const eIn=eps.find(e=>e.direction==='in').endpointNumber, eOut=eps.find(e=>e.direction==='out').endpointNumber;
+    const idx=ctrl?ctrl.interfaceNumber:0;
+    const lc=new ArrayBuffer(7), v=new DataView(lc); v.setUint32(0,115200,true); v.setUint8(6,8);
+    try{ await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:idx}, lc); }catch(_){}
+    try{ await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x03,index:idx}); }catch(_){}
+    // 版を確かめる (v6 以降は ?ver に1行のJSONで返事をする)
+    let rx='', alive=true; const dc=new TextDecoder();
+    (async()=>{ while(alive){ try{ const r=await d.transferIn(eIn,64); if(r.data&&r.data.byteLength) rx+=dc.decode(r.data,{stream:true}); }catch(_){ break; } } })();
+    const enc=new TextEncoder();
+    await d.transferOut(eOut, enc.encode('?ver\n'));
+    const t0=Date.now(); let ver=null;
+    while(Date.now()-t0<1500 && !ver){ const m=rx.match(/\{[^\n]*"cfgver"[^\n]*\}/); if(m){ try{ ver=JSON.parse(m[0]); }catch(_){} } await new Promise(r=>setTimeout(r,50)); }
+    const cmd = ver ? '!pboot!' : '!boot!';
+    log(ver ? `本体のファーム ${ver.fw}。"${cmd}"（ドライブなし）を送ります` : `版の返事がありません（v5 以前）。"${cmd}" を送ります`, 'mid');
+    try{ await d.transferOut(eOut, enc.encode(cmd)); }catch(_){}
+    alive=false;
+    await new Promise(r=>setTimeout(r,400));
+    try{ await d.close(); }catch(_){}
+    setStatus('書き込みモードへ切り替えています…','mid');
+    if(await reconnect(8000)){ setStatus('書き込み口に接続しました','ok'); }
+    else{ setStatus('「書き込み口に接続」を押して「RP2 Boot」を選んでください','mid'); log('書き込み口を自動で見つけられませんでした（初めてのときは選ぶ必要があります）','mid'); }
+  }catch(e){ setStatus('切り替えられませんでした','ng'); log(`失敗: ${e.name}: ${e.message}`,'ng'); try{ await d.close(); }catch(_){} }
+  finally{ busy=false; refresh(); }
+}
+
 /* 一度許可した本体へ、選択画面なしでつなぎ直す */
 async function reconnect(timeoutMs=15000){
   const t0=Date.now();
@@ -265,6 +318,7 @@ async function startFlash(){
 
 /* ===== ボタン ===== */
 $('bConnect').onclick=connectPicker;
+$('bBoot').onclick=sendBootCommand;
 $('bFlash').onclick=()=>{
   $('dlgText').textContent=`本体のファームを「${$('file').files[0].name}」に書き換えます。書き込み中はUSBを抜かないでください。よろしいですか？`;
   $('dlg').style.display='flex';
