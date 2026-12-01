@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN 設定 v5</title>
+<title>MAG-SCAN 設定 v6</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -53,8 +53,8 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN 設定 v5</h1>
-<div class="note" id="pageDate" style="margin:-8px 0 10px">更新日 2026-11-30</div>
+<h1>MAG-SCAN 設定 v6</h1>
+<div class="note" id="pageDate" style="margin:-8px 0 10px">更新日 2026-12-01</div>
 
 <div class="card">
   <div class="row">
@@ -62,6 +62,7 @@
     <button id="bDisconnect" disabled>切断</button>
   </div>
   <div id="status">未接続</div>
+  <p class="note" id="reHint" style="display:none;color:#f0c05a">自動でつながらないときは、上の「本体を選んでつなぐ」を押して本体を選び直してください（Android では USB が付き直すと選び直しが必要なことがあります）。下のログに理由が出ています。</p>
   <p class="note" style="margin-bottom:0">本体の電源を入れ、USB-OTG ケーブルでつないでから押してください。切れても自動でつなぎ直します（「切断」を押すまで）。設定を変えるとすぐ本体の画面に出ます。「保存」を押すまでは、電源を切ると元に戻ります。</p>
 </div>
 
@@ -395,29 +396,35 @@ async function afterOpen(){
   showCfg(r.cfg, r.saved);
   $('settings').classList.remove('off');
   setStatus(`接続中（ファーム ${ver.fw}）`,'ok');
+  requestWakeLock();
   mEnable();
   refreshFlash();
 }
 
 let fwVersion=null, everSettings=false;
 async function connect(){
-  everSettings=false;
+  if(link) return;
+  const wasReconnecting = reconnecting;
+  if(!wasReconnecting) everSettings=false;
+  manualConnecting=true;
   try{
     setStatus('接続中…','mid');
     const dev=await navigator.usb.requestDevice({ filters:[{ vendorId: VID_RP }] });
     link=await openCdc(dev);
+    showReconnectHint(false);
     wantConnected=true;
     log(`接続: ${dev.productName||'?'}`,'ok');
     setConnected(true);
     await afterOpen();
   }catch(e){
     if(link){ const l=link; link=null; await l.close(); }
+    log(`接続失敗: ${e.name}: ${e.message}`,'ng');
     if(wantConnected){ startReconnect(); return; }
-    setConnected(false); setStatus('接続できませんでした','ng'); log(`接続失敗: ${e.name}: ${e.message}`,'ng');
-  }
+    setConnected(false); setStatus('接続できませんでした','ng');
+  }finally{ manualConnecting=false; }
 }
 async function disconnect(){
-  wantConnected=false;
+  wantConnected=false; releaseWakeLock(); showReconnectHint(false);
   if(link){ const l=link; link=null; await l.close(); }
   failWaiter('切断');
   fwVersion=null; setConnected(false); setStatus('未接続');
@@ -426,34 +433,72 @@ async function disconnect(){
 /* 接続が切れた。つなぎ直しを始める */
 function onLinkLost(reason){
   if(!link) return;
-  const l=link; link=null; l.close();
+  const l=link; link=null;
   failWaiter(reason);
   fwVersion=null;
   log(`接続が切れました（${reason}）`,'mid');
   setConnected(false);
-  if(wantConnected && !flashing) startReconnect();
-  else setStatus('未接続');
+  releaseWakeLock();
+  // 閉じ終わってからつなぎ直す (閉じている途中に開くと失敗するため)
+  l.close().finally(()=>{ if(wantConnected && !flashing) startReconnect(); else setStatus('未接続'); });
 }
 
-/* 一度許可した本体へ、選択画面なしで1秒ごとにつなぎ直す (「切断」を押すまで続ける) */
+/* 一度許可した本体へ、選択画面なしで1秒ごとにつなぎ直す (「切断」を押すまで続ける)
+ * v6: 失敗の理由をログに出す (同じ理由は1回だけ)。RECONNECT_HINT_AT 回つながらなければ
+ *     「本体を選んでつなぐ」を目立たせる。Android では USB が付き直すと選び直さないと
+ *     開けないことがあり、その場合は自動では何回やってもつながらないため。 */
+const RECONNECT_HINT_AT = 5;
+let manualConnecting=false;
+function showReconnectHint(on){
+  const b=$('bConnect'); b.classList.toggle('main', on || !link);
+  b.textContent = on ? '本体を選んでつなぐ' : '本体に接続';
+  $('reHint').style.display = on ? 'block' : 'none';
+}
 async function startReconnect(){
   if(reconnecting) return;
   reconnecting=true;
-  let tries=0;
-  while(wantConnected && !link && !flashing){
-    setStatus(`つなぎ直し中…（${++tries}回目）`,'mid');
-    for(const d of (await navigator.usb.getDevices()).filter(d=>d.vendorId===VID_RP)){
-      try{ link=await openCdc(d); break; }catch(_){ try{ await d.close(); }catch(__){} }
+  let tries=0; const seen=new Set();
+  const note=m=>{ if(!seen.has(m)){ seen.add(m); log(m,'mid'); } };
+  try{
+    while(wantConnected && !link && !flashing){
+      if(manualConnecting){ await sleep(300); continue; }
+      tries++;
+      setStatus(`つなぎ直し中…（${tries}回目）`,'mid');
+      if(tries===RECONNECT_HINT_AT) showReconnectHint(true);
+      let devs=[];
+      try{ devs=(await navigator.usb.getDevices()).filter(d=>d.vendorId===VID_RP); }
+      catch(e){ note(`機器の一覧を取れません: ${e.name}: ${e.message}`); }
+      if(!devs.length) note('許可済みの本体が見つかりません（USB が外れている、または選び直しが必要）');
+      for(const d of devs){
+        try{ link=await openCdc(d); break; }
+        catch(e){ note(`開けません: ${e.name}: ${e.message}`); try{ await d.close(); }catch(_){} }
+      }
+      if(link){
+        try{ await afterOpen(); log(`つなぎ直しました（${tries}回目）`,'ok'); break; }
+        catch(e){ note(`開けましたが本体の返事がありません: ${e.message}`); if(link){ const l=link; link=null; await l.close(); } }
+      }
+      await sleep(1000);
     }
-    if(link){
-      try{ await afterOpen(); log('つなぎ直しました','ok'); break; }
-      catch(e){ if(link){ const l=link; link=null; await l.close(); } }
-    }
-    await sleep(1000);
+  }catch(e){ log(`つなぎ直しが止まりました: ${e.name}: ${e.message}`,'ng'); }
+  finally{
+    reconnecting=false;
+    if(link) showReconnectHint(false);
+    setConnected(!!link);
+    if(!link && wantConnected && !flashing) setStatus('つながりません。「本体を選んでつなぐ」を押してください','ng');
   }
-  reconnecting=false;
-  setConnected(!!link);
 }
+
+/* 画面を消さない (画面が消えると Android が USB を止めることがあるため)。対応していなければ何もしない */
+let wakeLock=null;
+async function requestWakeLock(){
+  try{ if('wakeLock' in navigator && !wakeLock){ wakeLock=await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release',()=>{ wakeLock=null; }); } }catch(_){ wakeLock=null; }
+}
+function releaseWakeLock(){ try{ if(wakeLock) wakeLock.release(); }catch(_){} wakeLock=null; }
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible') return;
+  if(link) requestWakeLock();
+  else if(wantConnected && !flashing){ log('ページに戻りました。つなぎ直します'); startReconnect(); }
+});
 
 /* 2秒ごとの生存確認 */
 setInterval(async()=>{
