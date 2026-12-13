@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN 設定 v6</title>
+<title>MAG-SCAN 設定 v7</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -53,8 +53,8 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN 設定 v6</h1>
-<div class="note" id="pageDate" style="margin:-8px 0 10px">更新日 2026-12-01</div>
+<h1>MAG-SCAN 設定 v7</h1>
+<div class="note" id="pageDate" style="margin:-8px 0 10px">更新日 2026-12-13</div>
 
 <div class="card">
   <div class="row">
@@ -83,6 +83,11 @@
 <div id="meas" class="off">
   <div class="card">
     <p class="note" style="margin-top:0">測定用の治具に本体を画面を上にしてはめます。磁石は台に入れ、案内された穴に台のピンを差して「記録」を押します（磁石を動かすときは、本体ごと枠を持ち上げると楽です）。高さは「ケースの裏面から磁石の上面まで」です。記録はこのスマホに残るので、途中でページを閉じても続きからできます。鉄の道具は本体と磁石に近づけないでください。</p>
+    <div class="row" style="align-items:center;margin-bottom:8px">
+      <span style="font-size:14px">測る順番</span>
+      <select id="mPlanSel" style="flex:1"></select>
+    </div>
+    <div id="mPlanNote" class="note" style="margin:0 0 8px">—</div>
     <div class="row">
       <button id="mZero">ゼロ合わせ</button>
       <button id="mRestart">最初から</button>
@@ -748,7 +753,8 @@ $('bFlash').onclick=startFlash;
  * 高さはケースの裏面から磁石の上面まで[mm]。治具の柱の数字と同じ。                       */
 const M_HEIGHTS = [10,20,30,40,50,60];
 const M_STACK = {10:'10',20:'20',30:'30',40:'10＋30',50:'20＋30',60:'10＋20＋30'};   // 柱の重ね方
-const M_KEY = 'magscan_meas_v1';
+const M_KEY = 'magscan_meas_v1';           // 標準の順番の記録 (v6 以前と同じ場所)
+const M_PLAN_KEY = 'magscan_meas_plan';     // 選んでいる順番
 /* センサーは1回読むのに約0.21秒かかる (MLX90393 のフィルター7・OSR3、ライブラリの初期設定)。
  * 16回の平均で約3.4秒。ゼロ合わせ (zero) は本体側で32回 = 約7秒。 */
 const M_RAW_N = 16, M_READ_S = 0.22, M_ZERO_TIMEOUT_MS = 15000;
@@ -758,13 +764,35 @@ function mPointsS(){
   pts.push([0,30],[30,0],[0,-30],[-30,0]);
   return pts;   // 中心は2回 (最初と途中) 測って、置き直しのばらつきを見る
 }
-const M_PLAN = [];
-for(const h of M_HEIGHTS) for(const [x,y] of mPointsS()) M_PLAN.push({pole:'S',h,x,y});
-for(const h of [20,40]) for(const [x,y] of [[0,0],[20,0],[-20,0],[0,20],[0,-20]]) M_PLAN.push({pole:'N',h,x,y});
+/* 測る順番。順番ごとに記録を別の場所に残すので、順番を切り替えても記録は混ざらない。
+ * mag は CSV の「磁石の種類」の列に入れる値 (標準の順番は磁石を決めていないので空)。
+ * zeroEach: 高さが変わるところでゼロ合わせを促す。 */
+const M_PLANS = {
+  std: { label:'標準（高さ10〜60、1高さ30点）', mag:'', key:M_KEY, zeroEach:false,
+         note:'高さごとに25マス＋外側4点を測ります。最後に N 極を上にした確認があります。',
+         plan:(()=>{ const a=[];
+           for(const h of M_HEIGHTS) for(const [x,y] of mPointsS()) a.push({pole:'S',h,x,y});
+           for(const h of [20,40]) for(const [x,y] of [[0,0],[20,0],[-20,0],[0,20],[0,-20]]) a.push({pole:'N',h,x,y});
+           return a; })() },
+  m12x4: { label:'12×4mm 30点（柱10〜50）', mag:'12x4', key:'magscan_meas_12x4_v1', zeroEach:true,
+         note:'柱10・20・30・40・50 ごとに、中心→右20→上20→左20→下20→中心の6点。高さを変えるたびにゼロ合わせをします。h には柱の数字が入ります。',
+         plan:(()=>{ const a=[];
+           for(const h of [10,20,30,40,50]) for(const [x,y] of [[0,0],[20,0],[0,20],[-20,0],[0,-20],[0,0]]) a.push({pole:'S',h,x,y});
+           return a; })() },
+};
+let mPlanId = 'std';
+try{ const t=localStorage.getItem(M_PLAN_KEY); if(t && M_PLANS[t]) mPlanId=t; }catch(_){}
+let M_PLAN = M_PLANS[mPlanId].plan;
 
 let mState = { idx:0, rows:[] };
-function mLoad(){ try{ const t=localStorage.getItem(M_KEY); if(t){ const v=JSON.parse(t); if(v&&Array.isArray(v.rows)) mState=v; } }catch(_){} }
-function mStore(){ try{ localStorage.setItem(M_KEY, JSON.stringify(mState)); }catch(_){} }
+function mLoad(){ mState={idx:0,rows:[]}; try{ const t=localStorage.getItem(M_PLANS[mPlanId].key); if(t){ const v=JSON.parse(t); if(v&&Array.isArray(v.rows)) mState=v; } }catch(_){} }
+function mStore(){ try{ localStorage.setItem(M_PLANS[mPlanId].key, JSON.stringify(mState)); }catch(_){} }
+function mSetPlan(id){
+  if(!M_PLANS[id]) return;
+  mPlanId=id; M_PLAN=M_PLANS[id].plan;
+  try{ localStorage.setItem(M_PLAN_KEY,id); }catch(_){}
+  mLoad(); $('mPlanSel').value=id; $('mPlanNote').textContent=M_PLANS[id].note; mShow();
+}
 
 function dirText(x,y){
   const a=[];
@@ -796,7 +824,8 @@ function mShow(){
     const prev=M_PLAN[i-1];
     const change = !prev || prev.h!==cur.h || prev.pole!==cur.pole;
     $('mStep').textContent = `高さ ${cur.h}mm ／ ${dirText(cur.x,cur.y)}`;
-    $('mSub').textContent = `磁石の${cur.pole==='S'?'S極':'N極'}を上にして台を置く` + (change? `（ここから柱を ${M_STACK[cur.h]} に替える${prev&&prev.pole!==cur.pole?'・台の磁石を裏返す':''}）`:'');
+    const zero = change && M_PLANS[mPlanId].zeroEach;
+    $('mSub').textContent = `磁石の${cur.pole==='S'?'S極':'N極'}を上にして台を置く` + (change? `（ここから柱を ${M_STACK[cur.h]} に替える${prev&&prev.pole!==cur.pole?'・台の磁石を裏返す':''}${zero?'。先に磁石を離して「ゼロ合わせ」':''}）`:'');
     $('mSub').style.color = change? '#f0c05a' : '#c9d1d9';
     $('mRec').disabled=false;
   }
@@ -824,7 +853,7 @@ $('mRec').onclick=async()=>{
       $('mLast').textContent=`Bz=${w.z}：磁石が逆向きのようです（${cur.pole}極を上に）。置き直してもう一度押してください`;
       $('mLast').className='ng'; return;
     }
-    mState.rows.push({ pole:cur.pole, h:cur.h, x:cur.x, y:cur.y, bx:w.x, by:w.y, bz:w.z, sx:w.sx, sy:w.sy, sz:w.sz, n:w.n,
+    mState.rows.push({ mag:M_PLANS[mPlanId].mag, pole:cur.pole, h:cur.h, x:cur.x, y:cur.y, bx:w.x, by:w.y, bz:w.z, sx:w.sx, sy:w.sy, sz:w.sz, n:w.n,
       gx:r.geo.x, gy:r.geo.y, gz:r.geo.z, fw:fwVersion, t:new Date().toISOString() });
     mState.idx++; mStore();
     $('mLast').className=''; $('mLast').textContent=`記録: Bx ${w.x} / By ${w.y} / Bz ${w.z} uT（ばらつき ${w.sx}/${w.sy}/${w.sz}）`;
@@ -853,13 +882,14 @@ $('mZero').onclick=async()=>{
   catch(e){ log('ゼロ合わせ失敗: '+e.message,'ng'); }
 };
 function mCsv(){
-  const cols=['pole','h','x','y','bx','by','bz','sx','sy','sz','n','gx','gy','gz','fw','t'];
+  const cols=['mag','pole','h','x','y','bx','by','bz','sx','sy','sz','n','gx','gy','gz','fw','t'];
   return '# MAG-SCAN 補正測定。座標=画面を上にして右x+・上y+、原点=センサー中心、h=ケース裏面から磁石上面[mm]、B=地磁気を引いた値[uT]\n'
-    + cols.join(',')+'\n' + mState.rows.map(r=>cols.map(c=>r[c]).join(',')).join('\n')+'\n';
+    + `# 測る順番: ${M_PLANS[mPlanId].label}${mPlanId==='m12x4'?'。h は柱の数字':''}\n`
+    + cols.join(',')+'\n' + mState.rows.map(r=>cols.map(c=>r[c]??'').join(',')).join('\n')+'\n';
 }
 $('mSave').onclick=()=>{
   const b=new Blob([mCsv()],{type:'text/csv'}), a=document.createElement('a');
-  a.href=URL.createObjectURL(b); a.download=`magscan_meas_${new Date().toISOString().slice(0,10)}.csv`; a.click();
+  a.href=URL.createObjectURL(b); a.download=`magscan_meas_${mPlanId==='std'?'':M_PLANS[mPlanId].mag+'_'}${new Date().toISOString().slice(0,10)}.csv`; a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),5000); log('CSVを保存しました','ok');
 };
 $('mCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(mCsv()); log('CSVをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
@@ -867,7 +897,9 @@ $('mClear').onclick=async()=>{
   if(!await confirmDlg(`記録 ${mState.rows.length} 件を全部消して、最初の点に戻ります。元に戻せません。よろしいですか？`,'全部消す')) return;
   mState={idx:0,rows:[]}; mStore(); mShow(); log('測定の記録を消しました','mid');
 };
-mLoad();
+for(const [id,p] of Object.entries(M_PLANS)){ const o=document.createElement('option'); o.value=id; o.textContent=p.label; $('mPlanSel').appendChild(o); }
+$('mPlanSel').onchange=e=>{ mSetPlan(e.target.value); log(`測る順番: ${M_PLANS[mPlanId].label}（記録 ${mState.rows.length} 件）`); };
+mSetPlan(mPlanId);
 
 /* ===================== ボタン・その他 ===================== */
 $('bConnect').onclick=connect;
