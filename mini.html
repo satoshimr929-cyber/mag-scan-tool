@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG-SCAN mini 補正の測定 v1</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0 auto; background:#121417; color:#e6e6e6; font-family: system-ui, sans-serif;
+         padding:14px 12px 40px; max-width:520px; }
+  h1 { font-size:17px; margin:4px 0 12px; }
+  h2 { font-size:13px; color:#9aa3ad; margin:18px 0 6px; font-weight:600; }
+  .card { background:#1b1f24; border:1px solid #2c323a; border-radius:10px; padding:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  button { flex:1; min-width:110px; font-size:15px; padding:12px 8px; border-radius:9px;
+           border:1px solid #3a424c; background:#262c33; color:#eee; }
+  button.main { background:#0a5566; border-color:#16a0b8; }
+  button.warn { background:#5a2a14; border-color:#c0602a; }
+  button:disabled { opacity:.4; }
+  select { font-size:14px; padding:6px; border-radius:7px; background:#262c33; color:#eee; border:1px solid #3a424c; }
+  .ok { color:#5fd38a; } .ng { color:#ff6b6b; } .mid { color:#f0c05a; }
+  #status { font-size:15px; font-weight:600; margin:8px 0 0; }
+  .note { font-size:12px; color:#8a939d; line-height:1.6; }
+  #live { font: 13px/1.6 ui-monospace, monospace; color:#bfe7ef; min-height:21px; margin-top:6px; }
+  #log { background:#0b0d0f; border:1px solid #2c323a; border-radius:8px; padding:8px;
+         font: 12px/1.5 ui-monospace, monospace; height:180px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  #meas.off { opacity:.35; pointer-events:none; }
+  #mStep { font-size:17px; font-weight:700; margin:4px 0; }
+  #mSub { font-size:14px; color:#c9d1d9; margin-bottom:6px; }
+  #mLast, #zLast { font: 12px/1.5 ui-monospace, monospace; color:#bfe7ef; min-height:18px; }
+  svg#mGrid { width:100%; max-width:240px; display:block; margin:6px auto; }
+  .dlg { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; align-items:center; justify-content:center; padding:20px; }
+  .dlg .card { max-width:420px; }
+</style>
+</head>
+<body>
+<h1>MAG-SCAN mini 補正の測定 v1</h1>
+<div class="note" style="margin:-8px 0 10px">更新日 2026-12-20</div>
+
+<div class="card">
+  <div class="row">
+    <button class="main" id="bConnect">mini に接続</button>
+    <button id="bDisconnect" disabled>切断</button>
+  </div>
+  <div id="status">未接続</div>
+  <div id="live">—</div>
+  <p class="note" style="margin-bottom:0">mini とスマホを USB ケーブルでつないでから押し、一覧から機器を選んでください（Android の許可画面が出たら許可）。mini のファーム v2.5 で使えます。iPhone は使えません。</p>
+</div>
+
+<h2>補正の測定</h2>
+<div id="meas" class="off">
+  <div class="card">
+    <p class="note" style="margin-top:0">mini 用の治具に、LED の面を上、USB の端を手前（下の板の三角と反対）にしてはめます。右・左・上・下は、LED の面を上から見た向きです。高さは柱の数字（ケースの裏面から磁石の上面まで）。記録はこのスマホに残るので、途中でページを閉じても続きからできます。鉄の道具は mini と磁石に近づけないでください。</p>
+    <div class="row" style="align-items:center;margin-bottom:8px">
+      <span style="font-size:14px">磁石</span>
+      <select id="mMagSel" style="flex:1">
+        <option value="12x4">12×4mm（スライドボックスの磁石 1個）</option>
+        <option value="12x8">φ12×8mm（治具の磁石）</option>
+      </select>
+    </div>
+    <div class="row">
+      <button id="mZero">ゼロ合わせ</button>
+      <button id="mRestart">最初から</button>
+    </div>
+    <div id="zLast">ゼロ合わせ：まだ</div>
+    <p class="note">ゼロ合わせ：mini は治具に置いたまま、磁石を治具から外して 35cm 以上離してから押してください（手に持ったままだとずれます）。高さを変えたときにも押します。</p>
+  </div>
+  <div class="card" style="margin-top:10px">
+    <div id="mProg" class="note">—</div>
+    <div id="mStep">—</div>
+    <div id="mSub">—</div>
+    <svg id="mGrid" viewBox="-35 -56 70 112"></svg>
+    <div class="row">
+      <button class="main" id="mRec" style="font-size:17px;padding:16px">記録</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="mBack">1つ戻る</button>
+      <button id="mSkip">とばす</button>
+    </div>
+    <div id="mLast">—</div>
+  </div>
+  <div class="card" style="margin-top:10px">
+    <div id="mCount" class="note" style="margin-top:0">記録 0 件</div>
+    <div class="row">
+      <button id="mSave">CSVを保存</button>
+      <button id="mCopy">CSVをコピー</button>
+    </div>
+    <div class="row" style="margin-top:8px"><button class="warn" id="mClear">記録を全部消す</button></div>
+  </div>
+</div>
+
+<h2>ログ</h2>
+<div id="log"></div>
+<div class="row" style="margin-top:8px">
+  <button id="bCopy">ログをコピー</button>
+  <button id="bClear">ログを消す</button>
+</div>
+
+<div class="dlg" id="dlg"><div class="card">
+  <div id="dlgText" style="font-size:15px;line-height:1.6;margin-bottom:12px"></div>
+  <div class="row"><button id="dlgNo">やめる</button><button class="main" id="dlgYes">OK</button></div>
+</div></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const logEl = $('log');
+function log(msg, cls){
+  const d=document.createElement('div'); if(cls) d.className=cls;
+  const t=new Date(); d.textContent=`${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}:${String(t.getSeconds()).padStart(2,'0')} ${msg}`;
+  logEl.appendChild(d); logEl.scrollTop=logEl.scrollHeight;
+}
+function confirmDlg(text, yes){
+  return new Promise(res=>{
+    $('dlgText').textContent=text; $('dlgYes').textContent=yes||'OK'; $('dlg').style.display='flex';
+    $('dlgYes').onclick=()=>{ $('dlg').style.display='none'; res(true); };
+    $('dlgNo').onclick=()=>{ $('dlg').style.display='none'; res(false); };
+  });
+}
+
+/* ========================================================================
+ * 受信した文字を行に分ける
+ * ====================================================================== */
+class LineSink {
+  constructor(onLine){ this.dec=new TextDecoder(); this.buf=''; this.onLine=onLine; }
+  push(bytes){
+    this.buf += this.dec.decode(bytes, {stream:true});
+    let i;
+    while((i=this.buf.indexOf('\n'))>=0){
+      const line=this.buf.slice(0,i).replace(/\r$/,''); this.buf=this.buf.slice(i+1);
+      if(line) this.onLine(line);
+    }
+    if(this.buf.length>2000) this.buf='';   // 改行が来ないときに溜め込まない
+  }
+}
+
+/* ========================================================================
+ * CH340 / CH341（WebUSB）
+ *  mag-scan-mini-usb の書き込みページ（2026-11-28 に Android で実機確認）と同じ接続のしかた。
+ *  Linux の ch341 ドライバと同じ制御転送で、ボーレートとパリティを設定する
+ * ====================================================================== */
+class CH340Usb {
+  constructor(queue) { this.q = queue; this.dev = null; this.running = false; }
+  get name() { return 'WebUSB'; }
+
+  static describe(d) {
+    const h = (v) => v.toString(16).padStart(4, '0');
+    return `VID ${h(d.vendorId)} / PID ${h(d.productId)}`
+      + (d.manufacturerName ? ` / ${d.manufacturerName}` : '')
+      + (d.productName ? ` / ${d.productName}` : '');
+  }
+
+  async open() {
+    this.dev = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x1a86 }] });
+    this.info = CH340Usb.describe(this.dev);
+    await this.dev.open();
+    if (!this.dev.configuration) await this.dev.selectConfiguration(1);
+    const iface = this.dev.configuration.interfaces[0];
+    await this.dev.claimInterface(iface.interfaceNumber);
+    this.ifaceNo = iface.interfaceNumber;
+    for (const ep of iface.alternate.endpoints) {
+      if (ep.type !== 'bulk') continue;
+      if (ep.direction === 'in') this.epIn = ep.endpointNumber;
+      else this.epOut = ep.endpointNumber;
+    }
+    if (!this.epIn || !this.epOut) throw new Error('CH340 のエンドポイントが見つかりません');
+
+    const ver = await this.ctrlIn(0x5F, 0, 0, 2);          // READ_VERSION
+    this.version = ver.getUint8(0);
+    await this.ctrlOut(0xA1, 0, 0);                         // SERIAL_INIT
+    await this.setLine('none');
+    await this.ctrlOut(0xA4, 0xFF, 0);                      // DTR/RTS を出さない
+    this.running = true;
+    this.readLoop();
+  }
+
+  async ctrlOut(request, value, index) {
+    const r = await this.dev.controlTransferOut(
+      { requestType: 'vendor', recipient: 'device', request, value, index });
+    if (r.status !== 'ok') throw new Error(`制御転送 0x${request.toString(16)} 失敗`);
+  }
+  async ctrlIn(request, value, index, length) {
+    const r = await this.dev.controlTransferIn(
+      { requestType: 'vendor', recipient: 'device', request, value, index }, length);
+    if (r.status !== 'ok') throw new Error(`制御転送 0x${request.toString(16)} 失敗`);
+    return r.data;
+  }
+
+  static divisor(baud) {
+    let factor = Math.floor(1532620800 / baud);
+    let div = 3;
+    while (factor > 0xfff0 && div > 0) { factor >>= 3; div--; }
+    if (factor > 0xfff0) throw new Error('このボーレートは設定できません');
+    factor = 0x10000 - factor;
+    return (factor & 0xff00) | div | 0x80;                 // bit7: 受信をすぐ返す
+  }
+
+  async setLine(parity, baud = 115200) {
+    let lcr = 0x80 | 0x40 | 0x03;                           // RX/TX 有効、8ビット
+    if (parity === 'even') lcr |= 0x08 | 0x10;
+    await this.ctrlOut(0x9A, 0x1312, CH340Usb.divisor(baud));
+    await this.ctrlOut(0x9A, 0x2518, lcr);
+  }
+
+  // 受信の要求を常に複数出しておき、CH340 の小さな受信バッファがあふれないようにする
+  async readLoop() {
+    const DEPTH = 4;
+    const pending = [];
+    try {
+      for (let i = 0; i < DEPTH; i++) pending.push(this.dev.transferIn(this.epIn, 64));
+      while (this.running) {
+        const r = await pending.shift();
+        if (this.running) pending.push(this.dev.transferIn(this.epIn, 64));
+        if (r.data && r.data.byteLength) this.q.push(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength));
+      }
+    } catch (e) {
+      if (this.running) { this.running = false; this.onLost && this.onLost(e); }
+    }
+    for (const p of pending) p.catch(() => {});
+  }
+
+  async write(bytes) {
+    const r = await this.dev.transferOut(this.epOut, bytes);
+    if (r.status !== 'ok') throw new Error('送信に失敗しました');
+  }
+
+  async close() {
+    this.running = false;
+    try { await this.dev.releaseInterface(this.ifaceNo); } catch (_) {}
+    try { await this.dev.close(); } catch (_) {}
+  }
+}
+
+/* ========================================================================
+ * Web Serial（PC の Chrome など。OS のドライバを使う）
+ * ====================================================================== */
+class WebSerialPort {
+  constructor(queue) { this.q = queue; this.port = null; }
+  get name() { return 'Web Serial'; }
+
+  async open() {
+    this.port = await navigator.serial.requestPort();
+    await this.port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: 'none', bufferSize: 4096 });
+    try { await this.port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
+    this.loop = this.readLoop();
+  }
+
+  async readLoop() {
+    try {
+      for (;;) {
+        const { value, done } = await this.reader.read();
+        if (done) break;
+        if (value) this.q.push(value);
+      }
+    } catch (e) {
+      if (!this.closing) this.onLost && this.onLost(e);
+    }
+  }
+
+  async write(bytes) { await this.writer.write(bytes); }
+
+  async close() {
+    if (!this.port) return;
+    this.closing = true;
+    try { await this.reader.cancel(); } catch (_) {}
+    await this.loop;
+    try { this.reader.releaseLock(); } catch (_) {}
+    try { this.writer.releaseLock(); } catch (_) {}
+    try { await this.port.close(); } catch (_) {}
+  }
+}
+
+/* ========================================================================
+ * mini の出力（ファーム v2.5）
+ *  CSV 20 Hz：ms,state,up,down,left,right,strength,polarity,dx,dy,dirX,dirY,vbat,vdda
+ *  '#' で始まる行はお知らせ（"# zero: ... OK" など）
+ * ====================================================================== */
+const COLS = ['ms','state','up','down','left','right','strength','polarity','dx','dy','dirX','dirY','vbat','vdda'];
+const RUN_STATES = ['IDLE','DETECT','CENTER'];
+let link = null, wake = null;
+let last = null, lastAt = 0;          // 最後に受け取ったCSVの行
+let collector = null;                 // 記録中に行を集める
+let zeroInfo = null;                  // 最後のゼロ合わせの結果（mini が出した行）
+let gainInfo = '';                    // mini が起動時に出す "# gain:" の値（接続中に起動したときだけ分かる）
+let zeroWaiter = null;
+
+function parseRow(line){
+  const p=line.split(',');
+  if(p.length!==COLS.length || !/^[A-Z]+$/.test(p[1])) return null;
+  const r={state:p[1]};
+  for(let i=0;i<COLS.length;i++){ if(i===1) continue; const v=Number(p[i]); if(!Number.isFinite(v)) return null; r[COLS[i]]=v; }
+  return r;
+}
+
+function onLine(line){
+  if(line.startsWith('#')){
+    log(line.slice(1).trim());
+    const z=line.match(/^#\s*zero:(.*)\s(OK|NG)\s*$/);
+    if(z){
+      zeroInfo={ text:z[1].trim(), ok:z[2]==='OK', t:new Date().toISOString() };
+      showZero();
+      if(zeroWaiter){ const w=zeroWaiter; zeroWaiter=null; w(zeroInfo); }
+    }
+    const g=line.match(/^#\s*gain:(.*)$/); if(g){ gainInfo=g[1].trim(); }
+    return;
+  }
+  const r=parseRow(line); if(!r) return;
+  last=r; lastAt=Date.now();
+  if(collector) collector.push(r);
+}
+
+function showZero(){
+  if(!zeroInfo){ $('zLast').textContent='ゼロ合わせ：まだ'; $('zLast').className=''; return; }
+  $('zLast').textContent=`ゼロ合わせ ${zeroInfo.ok?'OK':'NG'}：${zeroInfo.text}`;
+  $('zLast').className= zeroInfo.ok? '' : 'ng';
+}
+
+setInterval(()=>{
+  if(!link){ $('live').textContent='—'; return; }
+  if(!last || Date.now()-lastAt>1500){ $('live').textContent='mini からの値が届いていません'; $('live').className='mid'; return; }
+  $('live').className='';
+  $('live').textContent=`${last.state}  strength ${last.strength.toFixed(0)}  dx ${last.dx.toFixed(3)}  dy ${last.dy.toFixed(3)}`;
+}, 250);
+
+async function send(text){ if(link) await link.write(new TextEncoder().encode(text)); }
+
+/* ========================================================================
+ * 接続
+ * ====================================================================== */
+function pickMethod(){
+  const android=/Android/i.test(navigator.userAgent);
+  if(android && navigator.usb) return 'usb';
+  if(navigator.serial) return 'serial';
+  if(navigator.usb) return 'usb';
+  return null;
+}
+function setConn(){
+  $('bConnect').disabled=!!link; $('bDisconnect').disabled=!link;
+  $('meas').classList.toggle('off', !link);
+}
+async function connect(){
+  const m=pickMethod();
+  if(!m){ log('このブラウザは USB に対応していません（Android の Chrome で開いてください）','ng'); return; }
+  const sink=new LineSink(onLine);
+  const port= m==='serial' ? new WebSerialPort(sink) : new CH340Usb(sink);
+  try{ await port.open(); }
+  catch(e){
+    if(e.name==='NotFoundError'){ log('機器が選ばれませんでした'); return; }
+    if(port.info) log(`選んだ機器：${port.info}`);
+    log(`接続できません：${e.message}`,'ng');
+    if(m==='usb' && !/Android/i.test(navigator.userAgent)) log('PC では OS のドライバが CH340 を使っていることがあります','mid');
+    try{ await port.close(); }catch(_){}
+    return;
+  }
+  port.onLost=()=>{ log('mini との接続が切れました','ng'); link=null; $('status').textContent='未接続'; $('status').className=''; setConn(); };
+  link=port; last=null;
+  if(port.info) log(`選んだ機器：${port.info}`);
+  $('status').textContent=`接続中（${port.name}）`; $('status').className='ok';
+  log(`接続しました（${port.name}）`,'ok');
+  try{ wake=await navigator.wakeLock?.request('screen'); }catch(_){}
+  setConn();
+}
+async function disconnect(){
+  if(!link) return;
+  const p=link; link=null; p.onLost=null;
+  await p.close();
+  try{ await wake?.release(); }catch(_){} wake=null;
+  $('status').textContent='未接続'; $('status').className=''; log('切断しました'); setConn();
+}
+document.addEventListener('visibilitychange', async()=>{
+  if(document.visibilityState==='visible' && link && !wake){ try{ wake=await navigator.wakeLock?.request('screen'); }catch(_){} }
+  if(document.visibilityState!=='visible') wake=null;
+});
+
+/* ========================================================================
+ * 測る順番：柱 10〜50 ごとに、中心→右10→右20→上10→上20→左10→左20→下10→下20→中心（10点×5＝50点）
+ *  中心は2回（最初と最後）測って、置き直しのばらつきを見る
+ * ====================================================================== */
+const M_KEY='magscan_mini_meas_v1', M_MAG_KEY='magscan_mini_mag';
+const M_HEIGHTS=[10,20,30,40,50];
+const M_STACK={10:'10',20:'20',30:'30',40:'10＋30',50:'20＋30'};
+const M_PTS=[[0,0],[10,0],[20,0],[0,10],[0,20],[-10,0],[-20,0],[0,-10],[0,-20],[0,0]];
+const M_PLAN=[]; for(const h of M_HEIGHTS) for(const [x,y] of M_PTS) M_PLAN.push({pole:'S',h,x,y});
+const REC_SETTLE_MS=500, REC_MS=3000;   // 押してから0.5秒捨てて、3秒（約60行）を平均する
+const POL_CHECK_MIN=80;                 // 中心でこれより強いときだけ磁石の向きを確かめる（ファームの探知開始と同じ値）
+
+let mState={idx:0,rows:[]};
+function mLoad(){ try{ const t=localStorage.getItem(M_KEY); if(t){ const v=JSON.parse(t); if(v&&Array.isArray(v.rows)) mState=v; } }catch(_){} }
+function mStore(){ try{ localStorage.setItem(M_KEY, JSON.stringify(mState)); }catch(_){} }
+
+function stats(a){
+  const n=a.length, mean=a.reduce((s,v)=>s+v,0)/n;
+  const sd=Math.sqrt(a.reduce((s,v)=>s+(v-mean)**2,0)/n);
+  return {mean, sd};
+}
+function mode(a){ const c={}; let best=a[0], k=0; for(const v of a){ c[v]=(c[v]||0)+1; if(c[v]>k){k=c[v];best=v;} } return best; }
+// 答えが分かっている場合の確認
+console.assert(stats([1,2,3]).mean===2 && Math.abs(stats([1,2,3]).sd-Math.sqrt(2/3))<1e-12, 'stats の確認');
+console.assert(mode(['CENTER','DETECT','CENTER'])==='CENTER', 'mode の確認');
+console.assert(M_PLAN.length===50, '50点');
+
+function dirText(x,y){
+  const a=[];
+  if(x) a.push(`${x>0?'右':'左'} ${Math.abs(x)}mm`);
+  if(y) a.push(`${y>0?'上':'下'} ${Math.abs(y)}mm`);
+  return a.length? a.join('・') : '中心';
+}
+const SVGNS='http://www.w3.org/2000/svg';
+function mDraw(){
+  const g=$('mGrid'); g.innerHTML='';
+  const el=(t,a)=>{ const e=document.createElementNS(SVGNS,t); for(const k in a) e.setAttribute(k,a[k]); g.appendChild(e); return e; };
+  // mini の外形 50×95mm、原点は中心の穴（上下の真ん中）。上が y＋（SVG は下向きが＋なので反転して描く）
+  el('rect',{x:-25,y:-47.5,width:50,height:95,rx:3,fill:'none',stroke:'#3a6f7a','stroke-width':0.8});
+  el('text',{x:0,y:-40,'font-size':5,fill:'#5d8f99','text-anchor':'middle'}).textContent='上';
+  el('text',{x:0,y:44,'font-size':5,fill:'#5d8f99','text-anchor':'middle'}).textContent='USB（手前）';
+  const cur=M_PLAN[mState.idx];
+  const holes=[]; for(const [x,y] of M_PTS) if(!holes.some(h=>h[0]===x&&h[1]===y)) holes.push([x,y]);
+  for(const [x,y] of holes){
+    const on = cur && cur.x===x && cur.y===y;
+    el('circle',{cx:x,cy:-y,r:on?4.5:3,fill:on?'#ff6b6b':'#2c323a',stroke:on?'#fff':'#4a525c','stroke-width':0.6});
+  }
+  el('circle',{cx:0,cy:0,r:2,fill:'none',stroke:'#16a0b8','stroke-width':0.5});
+}
+function mShow(){
+  const n=M_PLAN.length, i=mState.idx, cur=M_PLAN[i];
+  $('mProg').textContent=`${Math.min(i+1,n)} / ${n}`;
+  if(!cur){ $('mStep').textContent='全部終わりました'; $('mSub').textContent='「CSVを保存」で書き出して、Claude に送ってください。'; $('mSub').style.color='#c9d1d9'; $('mRec').disabled=true; }
+  else{
+    const prev=M_PLAN[i-1];
+    const change=!prev || prev.h!==cur.h;
+    $('mStep').textContent=`柱 ${cur.h} ／ ${dirText(cur.x,cur.y)}`;
+    $('mSub').textContent='磁石の S極を上にして台を置く'+(change?`（ここから柱を ${M_STACK[cur.h]} に替える。先に磁石を離して「ゼロ合わせ」）`:'');
+    $('mSub').style.color= change? '#f0c05a' : '#c9d1d9';
+    $('mRec').disabled=false;
+  }
+  $('mCount').textContent=`記録 ${mState.rows.length} 件`;
+  mDraw();
+}
+
+$('mRec').onclick=async()=>{
+  const cur=M_PLAN[mState.idx]; if(!cur || !link) return;
+  $('mRec').disabled=true; $('mLast').className=''; $('mLast').textContent=`測っています…（約${Math.ceil((REC_SETTLE_MS+REC_MS)/1000)}秒、動かさないでください）`;
+  try{
+    await sleep(REC_SETTLE_MS);
+    collector=[]; await sleep(REC_MS);
+    const rows=collector; collector=null;
+    if(rows.length<10) throw new Error(`値が ${rows.length} 行しか届きませんでした`);
+    const bad=rows.filter(r=>!RUN_STATES.includes(r.state));
+    if(bad.length) throw new Error(`mini が ${bad[0].state} の状態でした（ゼロ合わせのやり直しや電池を確かめてください）`);
+    const s={}; for(const k of ['up','down','left','right','strength','polarity','dx','dy','vbat']) s[k]=stats(rows.map(r=>r[k]));
+    const row={ mag:$('mMagSel').value, pole:cur.pole, h:cur.h, x:cur.x, y:cur.y, n:rows.length,
+      up:s.up.mean, down:s.down.mean, left:s.left.mean, right:s.right.mean,
+      sd_up:s.up.sd, sd_down:s.down.sd, sd_left:s.left.sd, sd_right:s.right.sd,
+      strength:s.strength.mean, polarity:s.polarity.mean, dx:s.dx.mean, dy:s.dy.mean, sd_dx:s.dx.sd, sd_dy:s.dy.sd,
+      dirX:mode(rows.map(r=>r.dirX)), dirY:mode(rows.map(r=>r.dirY)), state:mode(rows.map(r=>r.state)), vbat:s.vbat.mean,
+      zero:zeroInfo?`${zeroInfo.text} ${zeroInfo.ok?'OK':'NG'}`:'', gain:gainInfo, t:new Date().toISOString() };
+    for(const k of ['up','down','left','right','sd_up','sd_down','sd_left','sd_right','strength','polarity']) row[k]=+row[k].toFixed(1);
+    for(const k of ['dx','dy','sd_dx','sd_dy']) row[k]=+row[k].toFixed(4);
+    row.vbat=+row.vbat.toFixed(2);
+    mState.rows.push(row); mState.idx++; mStore();
+    let msg=`記録: ${row.state}  strength ${row.strength}  dx ${row.dx}  dy ${row.dy}`;
+    // 磁石の向きは中心の点だけで確かめる（ファームは S極で polarity が＋の前提。実物での確認はまだ）
+    if(cur.x===0 && cur.y===0 && row.strength>=POL_CHECK_MIN && row.polarity<0){
+      msg+='\n磁石が逆向き（N極が上）かもしれません。違っていたら「1つ戻る」で測り直してください';
+      $('mLast').className='mid';
+    }
+    $('mLast').textContent=msg;
+    log(`測定 柱${cur.h} (${cur.x},${cur.y}): ${row.state} strength ${row.strength} dx ${row.dx} dy ${row.dy}`);
+  }catch(e){ collector=null; $('mLast').className='ng'; $('mLast').textContent='測れませんでした: '+e.message; log('測定失敗: '+e.message,'ng'); }
+  finally{ mShow(); }
+};
+$('mBack').onclick=()=>{
+  if(mState.idx<=0) return;
+  mState.idx--;
+  const p=M_PLAN[mState.idx];
+  for(let k=mState.rows.length-1;k>=0;k--){ const r=mState.rows[k]; if(r.h===p.h&&r.x===p.x&&r.y===p.y){ mState.rows.splice(k,1); break; } }
+  mStore(); $('mLast').className=''; $('mLast').textContent='1つ戻りました（その点の記録は消しました）'; mShow();
+};
+$('mSkip').onclick=()=>{ if(mState.idx<M_PLAN.length){ mState.idx++; mStore(); mShow(); } };
+$('mRestart').onclick=async()=>{
+  if(!await confirmDlg('最初の点に戻ります（記録は消しません）。よろしいですか？','最初から')) return;
+  mState.idx=0; mStore(); mShow();
+};
+$('mZero').onclick=async()=>{
+  if(!link) return;
+  if(!await confirmDlg('mini は治具に置いたままですか？ 磁石を治具から外して 35cm 以上離しましたか？','ゼロ合わせ')) return;
+  $('mZero').disabled=true; $('zLast').className=''; $('zLast').textContent='ゼロ合わせ中…（約3秒、動かさないでください）';
+  try{
+    const got=new Promise((res,rej)=>{ zeroWaiter=res; setTimeout(()=>{ if(zeroWaiter===res){ zeroWaiter=null; rej(new Error('mini から返事がありません')); } }, 8000); });
+    await send('z');
+    const z=await got;
+    if(z.ok) log('ゼロ合わせ OK','ok');
+    else log('ゼロ合わせ NG：磁石や鉄から離して、もう一度押してください（mini は自動でもやり直します）','ng');
+  }catch(e){ $('zLast').className='ng'; $('zLast').textContent='ゼロ合わせできませんでした: '+e.message; log('ゼロ合わせ失敗: '+e.message,'ng'); }
+  finally{ $('mZero').disabled=false; }
+};
+
+const CSV_COLS=['mag','pole','h','x','y','n','up','down','left','right','sd_up','sd_down','sd_left','sd_right',
+  'strength','polarity','dx','dy','sd_dx','sd_dy','dirX','dirY','state','vbat','zero','gain','t'];
+function mCsv(){
+  const q=v=>{ const s=String(v??''); return /[",\n]/.test(s)? `"${s.replace(/"/g,'""')}"` : s; };
+  return '# MAG-SCAN mini 補正測定（ファーム v2.5 の CSV を約3秒平均）。座標=LED面を上から見て右x+・上y+、原点=中心の穴、h=柱の数字（ケース裏面から磁石上面[mm]）\n'
+    + '# 値はファームの CSV のまま（ゼロを引いてゲインをかけた ADC カウント）。dirX・dirY・state はその間にいちばん多かった値。zero・gain は mini が出した行\n'
+    + CSV_COLS.join(',')+'\n' + mState.rows.map(r=>CSV_COLS.map(c=>q(r[c])).join(',')).join('\n')+'\n';
+}
+$('mSave').onclick=()=>{
+  const b=new Blob([mCsv()],{type:'text/csv'}), a=document.createElement('a');
+  a.href=URL.createObjectURL(b); a.download=`magscan_mini_meas_${$('mMagSel').value}_${new Date().toISOString().slice(0,10)}.csv`; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000); log('CSVを保存しました','ok');
+};
+$('mCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(mCsv()); log('CSVをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
+$('mClear').onclick=async()=>{
+  if(!await confirmDlg(`記録 ${mState.rows.length} 件を全部消して、最初の点に戻ります。元に戻せません。よろしいですか？`,'全部消す')) return;
+  mState={idx:0,rows:[]}; mStore(); mShow(); log('測定の記録を消しました','mid');
+};
+$('mMagSel').onchange=e=>{ try{ localStorage.setItem(M_MAG_KEY,e.target.value); }catch(_){} log(`磁石: ${e.target.selectedOptions[0].textContent}`); };
+try{ const v=localStorage.getItem(M_MAG_KEY); if(v) $('mMagSel').value=v; }catch(_){}
+
+$('bConnect').onclick=connect;
+$('bDisconnect').onclick=disconnect;
+$('bClear').onclick=()=>{ logEl.textContent=''; };
+$('bCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(logEl.innerText); log('ログをコピーしました','ok'); }catch(e){ log('コピーできませんでした','mid'); } };
+if('usb' in navigator) navigator.usb.addEventListener('disconnect',e=>{ if(link && link.dev && e.device===link.dev){ link.running=false; link.onLost && link.onLost(); } });
+
+mLoad(); mShow(); showZero(); setConn();
+log(('usb' in navigator || 'serial' in navigator) ? '準備完了。「mini に接続」を押してください。' : 'このブラウザは USB に対応していません（Android の Chrome で開いてください）', ('usb' in navigator || 'serial' in navigator)?'':'ng');
+</script>
+</body>
+</html>
