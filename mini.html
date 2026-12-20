@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG-SCAN mini 補正の測定 v1</title>
+<title>MAG-SCAN mini 補正の測定・ファーム更新 v2</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -19,7 +19,12 @@
   button.warn { background:#5a2a14; border-color:#c0602a; }
   button:disabled { opacity:.4; }
   select { font-size:14px; padding:6px; border-radius:7px; background:#262c33; color:#eee; border:1px solid #3a424c; }
-  .ok { color:#5fd38a; } .ng { color:#ff6b6b; } .mid { color:#f0c05a; }
+  .ok { color:#5fd38a; } .ng, .err { color:#ff6b6b; } .mid, .warn { color:#f0c05a; }
+  input[type=file] { width:100%; font-size:14px; color:#ccc; }
+  .bar { height:14px; background:#0b0d0f; border:1px solid #2c323a; border-radius:7px; overflow:hidden; margin-top:8px; }
+  .bar > div { height:100%; width:0; background:#16a0b8; transition: width .15s; }
+  label.opt { display:flex; gap:8px; align-items:flex-start; font-size:14px; padding:4px 0; }
+  label.opt input { margin-top:4px; flex:none; }
   #status { font-size:15px; font-weight:600; margin:8px 0 0; }
   .note { font-size:12px; color:#8a939d; line-height:1.6; }
   #live { font: 13px/1.6 ui-monospace, monospace; color:#bfe7ef; min-height:21px; margin-top:6px; }
@@ -35,7 +40,7 @@
 </style>
 </head>
 <body>
-<h1>MAG-SCAN mini 補正の測定 v1</h1>
+<h1>MAG-SCAN mini 補正の測定・ファーム更新 v2</h1>
 <div class="note" style="margin:-8px 0 10px">更新日 2026-12-20</div>
 
 <div class="card">
@@ -45,7 +50,7 @@
   </div>
   <div id="status">未接続</div>
   <div id="live">—</div>
-  <p class="note" style="margin-bottom:0">mini とスマホを USB ケーブルでつないでから押し、一覧から機器を選んでください（Android の許可画面が出たら許可）。mini のファーム v2.5 で使えます。iPhone は使えません。</p>
+  <p class="note" style="margin-bottom:0">mini とスマホを USB ケーブルでつないでから押し、一覧から機器を選んでください（Android の許可画面が出たら許可）。補正の測定は mini のファーム v2.5 で使えます。ファーム更新は、mini が動いていなくても（手動で書き込みモードに入れれば）使えます。iPhone は使えません。</p>
 </div>
 
 <h2>補正の測定</h2>
@@ -90,6 +95,23 @@
   </div>
 </div>
 
+<h2>ファーム更新</h2>
+<div class="card" id="fw">
+  <b style="font-size:14px">1. ファーム（.bin）を選ぶ</b>
+  <input type="file" id="fFile" accept=".bin,application/octet-stream" style="margin-top:8px">
+  <div id="fInfo" class="note">まだ選ばれていません</div>
+  <b style="font-size:14px;display:block;margin-top:10px">2. 書き込みモードへの入り方</b>
+  <label class="opt"><input type="radio" name="fEntry" value="auto" checked><span>自動（mini にコマンド <code>!boot!</code> を送って切り替える。ファーム v2.5 以降）</span></label>
+  <label class="opt"><input type="radio" name="fEntry" value="manual"><span>手動（BOOT ボタンを押したままリセットボタンを押して離し、BOOT を離してから「書き込む」）</span></label>
+  <label class="opt"><input type="checkbox" id="fKeep" checked><span>ファームの分だけ消去する（保存したゲインを残す）</span></label>
+  <div class="row" style="margin-top:10px">
+    <button class="warn" id="fFlash" disabled>書き込む</button>
+  </div>
+  <div id="fStatus" class="note" style="font-size:14px">待機中</div>
+  <div class="bar"><div id="fProg"></div></div>
+  <p class="note">先に上の「mini に接続」でつないでください。電池が付いているときは、電源スイッチを OFF にしてから書き込みます。消去 → 書き込み → 照合 → 起動まで自動で進み、終わると mini は新しいファームで動き出します（つないだまま測定に戻れます）。</p>
+</div>
+
 <h2>ログ</h2>
 <div id="log"></div>
 <div class="row" style="margin-top:8px">
@@ -105,7 +127,6 @@
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const logEl = $('log');
 function log(msg, cls){
   const d=document.createElement('div'); if(cls) d.className=cls;
@@ -136,13 +157,44 @@ class LineSink {
   }
 }
 
+/* ------------------------------------------------------------------------
+ * ここから「書き込みの手順」まで：mag-scan-mini-usb の書き込みページ（2026-11-28 に Android で実機確認）
+ * の部分をそのまま使っている（受信バッファ・CH340・Web Serial・STM32 ブートローダー・書き込み）
+ * ---------------------------------------------------------------------- */
+/* ========================================================================
+ * 受信バッファ
+ * ====================================================================== */
+class ByteQueue {
+  constructor() { this.buf = []; this.waiter = null; }
+  push(bytes) {
+    for (const b of bytes) this.buf.push(b);
+    if (this.waiter) { const w = this.waiter; this.waiter = null; w(); }
+  }
+  clear() { this.buf.length = 0; }
+  async read(n, timeoutMs) {
+    const end = Date.now() + timeoutMs;
+    while (this.buf.length < n) {
+      const left = end - Date.now();
+      if (left <= 0) throw new TimeoutError(`応答なし（${timeoutMs} ms、${this.buf.length} / ${n} バイト受信）`);
+      await new Promise(res => {
+        const t = setTimeout(() => { if (this.waiter === res) this.waiter = null; res(); }, left);
+        this.waiter = () => { clearTimeout(t); res(); };
+      });
+    }
+    return Uint8Array.from(this.buf.splice(0, n));
+  }
+  async readByte(timeoutMs) { return (await this.read(1, timeoutMs))[0]; }
+}
+class TimeoutError extends Error {}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
 /* ========================================================================
  * CH340 / CH341（WebUSB）
- *  mag-scan-mini-usb の書き込みページ（2026-11-28 に Android で実機確認）と同じ接続のしかた。
  *  Linux の ch341 ドライバと同じ制御転送で、ボーレートとパリティを設定する
  * ====================================================================== */
 class CH340Usb {
-  constructor(queue) { this.q = queue; this.dev = null; this.running = false; }
+  constructor(queue, showAll = false) { this.q = queue; this.dev = null; this.running = false; this.showAll = showAll; }
   get name() { return 'WebUSB'; }
 
   static describe(d) {
@@ -153,8 +205,11 @@ class CH340Usb {
   }
 
   async open() {
-    this.dev = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x1a86 }] });
+    this.dev = await navigator.usb.requestDevice({ filters: this.showAll ? [] : [{ vendorId: 0x1a86 }] });
     this.info = CH340Usb.describe(this.dev);
+    if (this.dev.vendorId !== 0x1a86) {
+      throw new Error(`選んだ機器は CH340 系ではありません（${this.info}）`);
+    }
     await this.dev.open();
     if (!this.dev.configuration) await this.dev.selectConfiguration(1);
     const iface = this.dev.configuration.interfaces[0];
@@ -242,7 +297,11 @@ class WebSerialPort {
 
   async open() {
     this.port = await navigator.serial.requestPort();
-    await this.port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: 'none', bufferSize: 4096 });
+    await this.openWith('none');
+  }
+
+  async openWith(parity, baud = 115200) {
+    await this.port.open({ baudRate: baud, dataBits: 8, stopBits: 1, parity, bufferSize: 4096 });
     try { await this.port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
     this.writer = this.port.writable.getWriter();
     this.reader = this.port.readable.getReader();
@@ -261,17 +320,243 @@ class WebSerialPort {
     }
   }
 
-  async write(bytes) { await this.writer.write(bytes); }
-
-  async close() {
-    if (!this.port) return;
+  async closeInner() {
     this.closing = true;
     try { await this.reader.cancel(); } catch (_) {}
     await this.loop;
     try { this.reader.releaseLock(); } catch (_) {}
     try { this.writer.releaseLock(); } catch (_) {}
     try { await this.port.close(); } catch (_) {}
+    this.closing = false;
   }
+
+  async setLine(parity, baud = 115200) {
+    await this.closeInner();
+    await this.openWith(parity, baud);
+  }
+
+  async write(bytes) { await this.writer.write(bytes); }
+
+  async close() { if (this.port) await this.closeInner(); }
+}
+
+/* ========================================================================
+ * STM32 ROM ブートローダー（AN3155 の USART プロトコル）
+ * ====================================================================== */
+const ACK = 0x79, NACK = 0x1F;
+const CHIPS = {                     // PID → [名前, ページの大きさ]
+  0x410: ['STM32F10x 中容量（F103C8 など）', 1024],
+  0x412: ['STM32F10x 小容量', 1024],
+  0x414: ['STM32F10x 大容量', 2048],
+  0x418: ['STM32F105/107', 2048],
+  0x420: ['STM32F100 中・小容量', 1024],
+  0x430: ['STM32F10x XL容量', 2048],
+};
+
+class STM32Loader {
+  constructor(port, queue, log) { this.port = port; this.q = queue; this.log = log; }
+
+  async ack(timeoutMs = 1000, what = '') {
+    const b = await this.q.readByte(timeoutMs);
+    if (b === ACK) return;
+    if (b === NACK) throw new Error(`NACK が返りました ${what}`);
+    throw new Error(`予期しない応答 0x${b.toString(16)} ${what}`);
+  }
+
+  async command(code, what) {
+    this.q.clear();                           // 前の応答の残り（余分なバイト）を捨てる
+    await this.port.write(Uint8Array.of(code, code ^ 0xFF));
+    await this.ack(1000, what);
+  }
+
+  static withXor(bytes) {
+    let x = 0;
+    for (const b of bytes) x ^= b;
+    return Uint8Array.from([...bytes, x]);
+  }
+
+  static addr(a) { return STM32Loader.withXor([(a >>> 24) & 255, (a >>> 16) & 255, (a >>> 8) & 255, a & 255]); }
+
+  async sync() {
+    for (let i = 0; i < 6; i++) {
+      this.q.clear();
+      await this.port.write(Uint8Array.of(0x7F));
+      try {
+        const b = await this.q.readByte(400);
+        if (b === ACK || b === NACK) return;   // NACK は「すでに同期済み」
+      } catch (e) { if (!(e instanceof TimeoutError)) throw e; }
+      await sleep(100);
+    }
+    throw new Error('ブートローダーが応答しません（書き込みモードに入っていない可能性）');
+  }
+
+  async get() {
+    await this.command(0x00, '(GET)');
+    const n = await this.q.readByte(500);
+    const data = await this.q.read(n + 1, 500);
+    await this.ack(500, '(GET)');
+    this.blVersion = data[0];
+    this.cmds = Array.from(data.slice(1));
+    this.eraseCmd = this.cmds.includes(0x44) ? 0x44 : 0x43;
+  }
+
+  async getId() {
+    await this.command(0x02, '(GET ID)');
+    const n = await this.q.readByte(500);
+    const data = await this.q.read(n + 1, 500);
+    await this.ack(500, '(GET ID)');
+    this.pid = (data[0] << 8) | data[1];
+    return this.pid;
+  }
+
+  async erasePages(pages) {
+    if (this.eraseCmd === 0x44) {
+      await this.command(0x44, '(拡張消去)');
+      const n = pages.length - 1;
+      const bytes = [(n >> 8) & 255, n & 255];
+      for (const p of pages) bytes.push((p >> 8) & 255, p & 255);
+      await this.port.write(STM32Loader.withXor(bytes));
+    } else {
+      await this.command(0x43, '(消去)');
+      await this.port.write(STM32Loader.withXor([pages.length - 1, ...pages]));
+    }
+    await this.ack(5000 + pages.length * 100, '(消去)');
+  }
+
+  async eraseAll() {
+    if (this.eraseCmd === 0x44) {
+      await this.command(0x44, '(拡張消去)');
+      await this.port.write(Uint8Array.of(0xFF, 0xFF, 0x00));
+    } else {
+      await this.command(0x43, '(消去)');
+      await this.port.write(Uint8Array.of(0xFF, 0x00));
+    }
+    await this.ack(30000, '(全体消去)');
+  }
+
+  async writeMem(address, data) {           // data は 4 の倍数、256 バイト以下
+    await this.command(0x31, '(書き込み)');
+    await this.port.write(STM32Loader.addr(address));
+    await this.ack(1000, '(書き込みアドレス)');
+    await this.port.write(STM32Loader.withXor([data.length - 1, ...data]));
+    await this.ack(2000, `(書き込み 0x${address.toString(16)})`);
+  }
+
+  async readMem(address, length) {
+    await this.command(0x11, '(読み出し)');
+    await this.port.write(STM32Loader.addr(address));
+    await this.ack(1000, '(読み出しアドレス)');
+    await this.port.write(Uint8Array.of(length - 1, (length - 1) ^ 0xFF));
+    await this.ack(1000, '(読み出し長さ)');
+    return await this.q.read(length, 2000);
+  }
+
+  async go(address) {
+    await this.command(0x21, '(起動)');
+    await this.port.write(STM32Loader.addr(address));
+    await this.ack(1000, '(起動アドレス)');
+  }
+}
+
+/* ========================================================================
+ * 書き込みの手順
+ * ====================================================================== */
+const FLASH_BASE = 0x08000000;
+const FLASH_SIZE_DEFAULT = 64 * 1024;
+
+function checkImage(bin) {
+  const warn = [];
+  if (bin.length < 8) return ['ファイルが小さすぎます'];
+  const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const sp = dv.getUint32(0, true), reset = dv.getUint32(4, true);
+  if ((sp & 0xFFF00000) !== 0x20000000) warn.push(`先頭のスタック値 0x${sp.toString(16)} が RAM を指していません`);
+  if ((reset & 0xFFF00000) !== 0x08000000) warn.push(`リセットベクタ 0x${reset.toString(16)} がフラッシュを指していません`);
+  return warn;
+}
+
+async function flash({ port, queue, bin, entry, token, keepRest, log, progress }) {
+  const enc = new TextEncoder();
+
+  if (entry === 'auto') {
+    progress(2, '書き込みモードへ切り替え中');
+    await port.setLine('none');
+    queue.clear();
+    await port.write(enc.encode('\n' + token));
+    log(`コマンド「${token}」を送信`);
+    await sleep(400);
+  }
+
+  progress(5, 'ブートローダーと接続中');
+  await port.setLine('even');
+  await sleep(100);
+  const bl = new STM32Loader(port, queue, log);
+  await bl.sync();
+  await bl.get();
+  const pid = await bl.getId();
+  const chip = CHIPS[pid];
+  log(`ブートローダー v${bl.blVersion >> 4}.${bl.blVersion & 15}、チップID 0x${pid.toString(16)}${chip ? '（' + chip[0] + '）' : '（不明）'}`, 'ok');
+  const pageSize = chip ? chip[1] : 1024;
+  if (!chip) log(`チップID が一覧にないので、ページの大きさを ${pageSize} バイトとみなします`, 'warn');
+
+  if (bin.length > FLASH_SIZE_DEFAULT) {
+    throw new Error(`ファームが大きすぎます（${bin.length} バイト / ${FLASH_SIZE_DEFAULT} バイトまで）`);
+  }
+
+  // 4 の倍数に 0xFF で埋める
+  const size = Math.ceil(bin.length / 4) * 4;
+  const img = new Uint8Array(size).fill(0xFF);
+  img.set(bin);
+
+  progress(8, '消去中');
+  if (keepRest) {
+    const n = Math.ceil(size / pageSize);
+    const pages = Array.from({ length: n }, (_, i) => i);
+    await bl.erasePages(pages);
+    log(`ページ 0〜${n - 1} を消去（その後ろは残す）`);
+  } else {
+    await bl.eraseAll();
+    log('全体を消去');
+  }
+
+  const CHUNK = 256;
+  for (let off = 0; off < size; off += CHUNK) {
+    const part = img.subarray(off, Math.min(off + CHUNK, size));
+    await bl.writeMem(FLASH_BASE + off, part);
+    progress(10 + 60 * (off + part.length) / size, `書き込み中 ${off + part.length} / ${size} バイト`);
+  }
+  log(`${size} バイトを書き込み`);
+
+  // 読み出しが途中で欠けたら、少し待って量を減らしてやり直す（256 → 128 → 64 → 32）
+  let readChunk = CHUNK, retries = 0;
+  for (let off = 0; off < size; ) {
+    const len = Math.min(readChunk, size - off);
+    let got;
+    try {
+      got = await bl.readMem(FLASH_BASE + off, len);
+    } catch (e) {
+      if (!(e instanceof TimeoutError) || retries >= 6) throw e;
+      retries++;
+      log(`読み出しが途中で欠けました（${e.message}）。やり直します`, 'warn');
+      if (readChunk > 32) { readChunk /= 2; log(`読み出しの大きさを ${readChunk} バイトに減らします`, 'warn'); }
+      await sleep(300);
+      queue.clear();
+      continue;
+    }
+    for (let i = 0; i < len; i++) {
+      if (got[i] !== img[off + i]) {
+        throw new Error(`照合エラー：0x${(FLASH_BASE + off + i).toString(16)} が一致しません`);
+      }
+    }
+    off += len;
+    progress(70 + 28 * off / size, `照合中 ${off} / ${size} バイト`);
+  }
+  log('照合OK', 'ok');
+
+  progress(99, '起動中');
+  await bl.go(FLASH_BASE);
+  log('新しいファームを起動しました', 'ok');
+  progress(100, '完了');
+  return { pid };
 }
 
 /* ========================================================================
@@ -295,6 +580,11 @@ function parseRow(line){
   for(let i=0;i<COLS.length;i++){ if(i===1) continue; const v=Number(p[i]); if(!Number.isFinite(v)) return null; r[COLS[i]]=v; }
   return r;
 }
+
+// 受信の振り分け：ふだんは行に分けて読む。書き込み中はブートローダーの応答をバイトのまま渡す
+const lineSink = new LineSink(onLine);
+let flashQ = null;
+const rx = { push(b){ if(flashQ) flashQ.push(b); else lineSink.push(b); } };
 
 function onLine(line){
   if(line.startsWith('#')){
@@ -339,14 +629,15 @@ function pickMethod(){
   return null;
 }
 function setConn(){
-  $('bConnect').disabled=!!link; $('bDisconnect').disabled=!link;
-  $('meas').classList.toggle('off', !link);
+  $('bConnect').disabled=!!link || flashing; $('bDisconnect').disabled=!link || flashing;
+  $('meas').classList.toggle('off', !link || flashing);
+  $('fFlash').disabled=!link || !fBin || flashing;
+  $('fFile').disabled=flashing;
 }
 async function connect(){
   const m=pickMethod();
   if(!m){ log('このブラウザは USB に対応していません（Android の Chrome で開いてください）','ng'); return; }
-  const sink=new LineSink(onLine);
-  const port= m==='serial' ? new WebSerialPort(sink) : new CH340Usb(sink);
+  const port= m==='serial' ? new WebSerialPort(rx) : new CH340Usb(rx);
   try{ await port.open(); }
   catch(e){
     if(e.name==='NotFoundError'){ log('機器が選ばれませんでした'); return; }
@@ -519,6 +810,54 @@ $('mClear').onclick=async()=>{
 };
 $('mMagSel').onchange=e=>{ try{ localStorage.setItem(M_MAG_KEY,e.target.value); }catch(_){} log(`磁石: ${e.target.selectedOptions[0].textContent}`); };
 try{ const v=localStorage.getItem(M_MAG_KEY); if(v) $('mMagSel').value=v; }catch(_){}
+
+
+/* ========================================================================
+ * ファーム更新（.bin を STM32 の ROM ブートローダーで書き込む）
+ *  書き込みの手順 flash() は書き込みページと同じ。終わったら 8N1 に戻して、ふだんの読み取りに戻す
+ * ====================================================================== */
+let fBin=null, fName='', flashing=false;
+function fProgress(v, text){ $('fProg').style.width=v+'%'; $('fStatus').textContent=text; }
+$('fFile').onchange=async()=>{
+  const f=$('fFile').files[0]; fBin=null; fName='';
+  if(!f){ $('fInfo').textContent='まだ選ばれていません'; $('fInfo').className='note'; setConn(); return; }
+  const bin=new Uint8Array(await f.arrayBuffer());
+  if(bin.length===0){
+    $('fInfo').textContent=`${f.name} は空のファイルです（0 バイト）。Google ドライブなどから入れ直してください`; $('fInfo').className='note ng';
+    log(`${f.name} は 0 バイトでした`,'ng'); setConn(); return;
+  }
+  const warn=checkImage(bin);
+  fBin=bin; fName=f.name;
+  $('fInfo').textContent=`${f.name}（${bin.length.toLocaleString()} バイト）`; $('fInfo').className= warn.length? 'note ng' : 'note ok';
+  for(const w of warn) log(`注意：${w}。.bin ではないファイル（.elf / .hex など）の可能性があります`,'mid');
+  setConn();
+};
+$('fFlash').onclick=async()=>{
+  if(!link || !fBin || flashing) return;
+  const warn=checkImage(fBin);
+  if(warn.length && !await confirmDlg('ファイルの中身が STM32 のファームに見えません。このまま書き込みますか？','書き込む')) return;
+  const entry=document.querySelector('input[name=fEntry]:checked').value;
+  if(!await confirmDlg(`${fName} を mini に書き込みます。電池が付いているときは電源スイッチを OFF にしましたか？`+(entry==='manual'?' 書き込みモード（BOOT を押したままリセット）に入れましたか？':''),'書き込む')) return;
+  flashing=true; collector=null; setConn();
+  try{ wake=wake || await navigator.wakeLock?.request('screen'); }catch(_){}
+  const q=new ByteQueue(); flashQ=q;
+  const t0=performance.now();
+  let ok=false;
+  try{
+    log(`ファーム更新：${fName}（${fBin.length} バイト、${entry==='auto'?'自動':'手動'}）`);
+    await flash({ port:link, queue:q, bin:fBin, entry, token:'!boot!', keepRest:$('fKeep').checked, log, progress:fProgress });
+    log(`ファーム更新 完了（${((performance.now()-t0)/1000).toFixed(1)} 秒）`,'ok'); ok=true;
+    if(entry==='manual') log('手動で入れた場合は、BOOT ボタンを離してリセットすると確実に起動します');
+  }catch(e){
+    log(`ファーム更新 失敗：${e.message}`,'ng'); $('fStatus').textContent='失敗しました';
+    if(entry==='auto') log('自動で入れないときは「手動」を選び、BOOT を押したままリセットしてから、もう一度書き込んでください','mid');
+  }finally{
+    flashQ=null;
+    try{ if(link) await link.setLine('none'); }catch(e){ log('通信の設定を戻せませんでした：'+e.message,'mid'); }
+    flashing=false; setConn();
+    if(ok){ gainInfo=''; zeroInfo=null; showZero(); $('mLast').className=''; $('mLast').textContent='ファームを書き込みました。mini が起動してゼロ合わせをするので、測るときはもう一度「ゼロ合わせ」をしてください'; }
+  }
+};
 
 $('bConnect').onclick=connect;
 $('bDisconnect').onclick=disconnect;
